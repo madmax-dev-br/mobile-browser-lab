@@ -1,0 +1,971 @@
+{
+ "generated": "tools/make-limits.mjs",
+ "sources": {},
+ "sections": [
+  {
+   "id": "refused",
+   "title": "Refused by name",
+   "note": "The lab cannot give these semantics, so the call fails where it is made and is named in the run report.",
+   "source": "ios-binary/macho/TOLERANT-ANSWERS.md",
+   "rows": [
+    {
+     "what": "vm_remap / mach_vm_remap (copy = FALSE) of memory that is writable in either mapping",
+     "answer": "KERN_INVALID_ARGUMENT",
+     "why": "the two ranges must share their pages, so a write through one is seen through the other; the lab has one flat memory and cannot alias two ranges"
+    },
+    {
+     "what": "mmap(MAP_SHARED) of a file the app can write (its data container, /tmp)",
+     "answer": "MAP_FAILED, errno ENOTSUP",
+     "why": "writes through the mapping would have to reach the file, and writes to the file the mapping; the lab maps a copy"
+    },
+    {
+     "what": "mach_vm_map / vm_map of a memory object",
+     "answer": "stops the run by name",
+     "why": "memory objects (shared memory between mappings or processes) need aliasing"
+    },
+    {
+     "what": "vm_copy, vm_read, vm_write",
+     "answer": "not provided: the call stops the run as an unresolved symbol, by name",
+     "why": ""
+    },
+    {
+     "what": "shm_open, shm_unlink",
+     "answer": "not provided: unresolved symbol, by name",
+     "why": "shared memory objects need aliasing"
+    },
+    {
+     "what": "fork, vfork, execve / execv / execvp / execl*, posix_spawn / posix_spawnp, system, popen, kill of another pid, wait / waitpid / wait3 / wait4, setuid / setgid / seteuid / setegid / setgroups / initgroups, setsid / setpgid, ptrace (other than PT_DENY_ATTACH)",
+     "answer": "stops the run by name, in strict and in tolerant mode",
+     "why": "refused: an iOS app sandbox does not allow it; the device's errno is NOT YET MEASURED (macho/NOTES-FOR-BRINGUP.md, probes for a device or the simulator). Never a tolerant zero: fork answering 0 would tell the program it is the child"
+    },
+    {
+     "what": "setlocale / newlocale with a regional name (en_US.UTF-8, fr_FR.UTF-8, ...) for LC_ALL or any category but LC_CTYPE",
+     "answer": "NULL (newlocale: ENOENT), as for a locale the device does not have; LC_CTYPE accepts every UTF-8 name, and C.UTF-8 every category",
+     "why": "the lab has no regional numeric, monetary, time or collation tables; answering C's formats under a regional name would print numbers and dates differently from the device"
+    },
+    {
+     "what": "proc_listpids, proc_listallpids",
+     "answer": "stops the run by name, in strict and in tolerant mode",
+     "why": "what an iOS app's sandbox shows of other processes is NOT YET MEASURED (a device or the simulator); answering only the app itself, or nothing, could be wrong either way"
+    },
+    {
+     "what": "kqueue, kevent, kevent64, kevent_qos",
+     "answer": "stops the run by name, in strict and in tolerant mode",
+     "why": "kernel event queues are not implemented: readiness comes from poll, select and dispatch sources; a tolerant zero would be descriptor 0 (standard input)"
+    },
+    {
+     "what": "UIApplicationMain of an app that has not adopted the scene life cycle (no scene configuration in UIApplicationSceneManifest, no application:configurationForConnectingSceneSession:options:) whose recorded SDK is iOS 27.0 or later",
+     "answer": "stops the launch by name (an uncaught NSInternalInconsistencyException naming the rule), in strict and in tolerant mode",
+     "why": "iOS 27 stops such an app at launch (measured on Mac Catalyst with the 27.2 SDK by the UIKit front: it traps with SDK 27.0 or later and runs with 26.4 or earlier); a tolerant launch would show an app the device never shows. macho/tests/shapes.test.mjs SimulatorUIKitNoScenes"
+    },
+    {
+     "what": "fork, vfork, posix_spawn, execve",
+     "answer": "not provided: unresolved symbol, by name (an iOS app cannot create processes either)",
+     "why": ""
+    },
+    {
+     "what": "mach_port_request_notification",
+     "answer": "the request is recorded; when the port it watches is destroyed, the notification the lab does not send stops the run by name",
+     "why": "dead-name, no-senders and port-destroyed notifications are messages the lab does not generate"
+    }
+   ]
+  },
+  {
+   "id": "tolerated",
+   "title": "Tolerated and reported",
+   "note": "These succeed with an answer that differs from the device's only in the way given; each is named in the run report the first time it runs.",
+   "source": "ios-binary/macho/TOLERANT-ANSWERS.md",
+   "rows": [
+    {
+     "what": "vm_remap / mach_vm_remap (copy = FALSE) of read-only or executable memory",
+     "answer": "a copy, and both ranges are tracked as aliases: a later write to either stops the run by name",
+     "why": "pages that are never written read the same through a copy as through a shared mapping; the first write that would show the difference is refused instead of diverging"
+    },
+    {
+     "what": "mprotect / vm_protect / mach_vm_protect",
+     "answer": "the protection is recorded on the range, not enforced (a read or write through a page made PROT_NONE or read-only does not fault)",
+     "why": "only a program that relies on the fault (a guard page, a write barrier caught with a signal handler) behaves differently, and on a device that program would be stopped by the fault; writes to alias-tracked ranges (vm_remap above) do fault by name"
+    },
+    {
+     "what": "munmap / vm_deallocate / mach_vm_deallocate",
+     "answer": "decoded and translated code of the range is dropped; the pages keep their bytes and a later access does not fault; the address range is never handed out again",
+     "why": "only an access after the unmap (a use-after-free, which faults on a device) sees the difference; no other mapping can appear there"
+    },
+    {
+     "what": "complex.h (cabs, carg, cexp, clog, cpow, csqrt, the trigonometric and hyperbolic functions and their inverses; double, float, long double), named when an image imports one",
+     "answer": "FreeBSD msun's C99 Annex G functions, built unmodified (complex/build-complex.sh) over the lab's libm: ordinary values differ from Apple's libm in the last places (cpow, by its polar form, more), and some special values follow msun where Apple's libm makes another choice (cexp(x - 0i) has imaginary part -0 where Apple's gives +0, cexp(inf - inf i) is inf + nan i where Apple's gives nan + nan i)",
+     "why": "Apple's libm for iOS is not published; measured on macOS 27.2.1 over tests/src/complex.c's 8,451 probes, msun differs from Apple's libm on 2,273 (1,148 of the 5,251 special-value probes). Apple's open Libm-2026 complex.c (APSL 1.1) differs on 195 and waits for the owner's licence decision (NOTES-FOR-SITE.md)"
+    },
+    {
+     "what": "simd vector math (_simd_<function>_f4 / _d2, __sin_f4, __cos_f4, __sin_d2, __cos_d2)",
+     "answer": "each lane is the lab's scalar libm function of the same name (libsystem/simd.js)",
+     "why": "Apple's vector routines are separate algorithms that are not bit-identical to its scalar libm either: on tests/src/simd-math.c 99% of the lanes are within one ulp of Apple's (worst 4), Apple's vector cosf(0) is 0x3f7fffff, and the sign of some zeros (a zero vector remainder, tanf(-0)) and NaNs (fmod of a zero divisor, cos of an infinity) can differ; rounding, fma, nextafter, the inverses and the predicates are exact (tests/simd-math.test.mjs)"
+    },
+    {
+     "what": "mach_port_construct with flags beyond the context, queue limit and insert-send-right ones",
+     "answer": "the other flags are ignored and named in the report",
+     "why": "the remaining flags (guards, importance, temporary ownership) only change diagnostics and scheduling"
+    },
+    {
+     "what": "work run by a dispatch worker thread (the last-resort autorelease pool of a worker draining its queues)",
+     "answer": "the pool is popped when the worker runs out of work, as on a device, and also after every 1000 work items it runs in a row",
+     "why": "a device pops it only when the worker goes idle, so objects a block autoreleased are freed sooner than on a device only for a worker that ran 1000 items without a pause; what a block still needs it retains (the pool is never popped while a block runs)"
+    },
+    {
+     "what": "thread_policy_set (THREAD_EXTENDED_POLICY, THREAD_TIME_CONSTRAINT_POLICY, THREAD_PRECEDENCE_POLICY; read back by thread_policy_get), pthread_attr_setscope / setschedparam / setschedpolicy / setinheritsched / set_qos_class_np (read back by the getters), pthread_setschedparam, pthread_set_qos_class_self_np",
+     "answer": "accepted, not applied",
+     "why": "scheduling attributes change only when a thread runs, never what it computes; the stack size, guard size and detach state are applied"
+    },
+    {
+     "what": "os_state_add_handler (os_state_remove_handler)",
+     "answer": "the handler is kept and never called",
+     "why": "a device calls it only when a sysdiagnose or a crash report asks the process for its state; neither happens in the lab"
+    },
+    {
+     "what": "task_set_exception_ports / thread_set_exception_ports / task_swap_exception_ports / thread_swap_exception_ports (read back by the get and swap calls)",
+     "answer": "the handler, behavior and flavor are recorded per task and per thread and read back as xnu answers them; no exception message is ever sent to the port: a fault stops the run by name instead",
+     "why": "the lab stops a faulting program with a named report where a device would hand the fault to the exception port first; a handler that would have recovered from the fault (rare outside debuggers and crash reporters, which only record it) is not given the chance"
+    },
+    {
+     "what": "pthread_create with a stack the program supplied (pthread_attr_setstack / setstackaddr)",
+     "answer": "the thread runs on a stack of the lab's of that size; the attribute reads back the program's address",
+     "why": "only a program that looks at its stack memory through the buffer it supplied (or through the thread's stack bounds) sees the difference"
+    },
+    {
+     "what": "a thread running past the bottom of its stack",
+     "answer": "not caught at the guard page: the write lands in the memory below the stack",
+     "why": "on a device the guard page stops that program with a fault; only a program that overflows its stack is affected"
+    },
+    {
+     "what": "open_memstream / open_wmemstream / funopen / fropen / fwopen (libsystem/memstreams.js)",
+     "answer": "the stream is unbuffered: *bufp and *sizep are current after every write (not only after fflush or fclose), and a funopen callback is called with each stdio call's bytes instead of 1024-byte blocks",
+     "why": "POSIX defines the buffer and the size only after fflush or fclose, and a callback must accept any count; the bytes are the same"
+    },
+    {
+     "what": "setvbuf / setbuf / setbuffer / setlinebuf / fpurge",
+     "answer": "accepted; the streams stay unbuffered (each write reaches the descriptor at once); fpurge drops only the bytes pushed back with ungetc",
+     "why": "the bytes written are the same; only when they reach the descriptor differs. A buffered read stream would also drop what it had read ahead at fpurge, so the next read can differ"
+    },
+    {
+     "what": "flockfile / funlockfile / ftrylockfile",
+     "answer": "no lock is taken",
+     "why": "each stdio call is already atomic; only the interleaving of one thread's grouped calls with another thread's output can differ"
+    },
+    {
+     "what": "clock_gettime(CLOCK_PROCESS_CPUTIME_ID / CLOCK_THREAD_CPUTIME_ID), task_info user times, thread_info user times (a thread: since it was created), host CPU ticks (user ticks: the process time; the other processors idle)",
+     "answer": "the monotonic clock",
+     "why": "CPU time only measures; it never orders events"
+    },
+    {
+     "what": "getrusage",
+     "answer": "zeros",
+     "why": "resource usage only measures"
+    },
+    {
+     "what": "setrlimit",
+     "answer": "success; the limits are not applied",
+     "why": "the lab has no limits to lower; a program that relies on hitting one would be stopped by it on a device"
+    },
+    {
+     "what": "uuid_generate_time",
+     "answer": "a random (version 4) UUID",
+     "why": "callers use it for uniqueness, which a random UUID gives"
+    },
+    {
+     "what": "os_workgroup_join / os_workgroup_interval_start (os_workgroup)",
+     "answer": "the joins, cancellation, working arena and interval state are kept; the scheduling the device would do with them (running the group together, the deadlines) is not applied",
+     "why": "scheduling changes only when a thread runs, never what it computes, as for the pthread scheduling attributes"
+    },
+    {
+     "what": "a signal handler that ran on a thread waiting in a blocking call, for an action without SA_RESTART (libsystem/signals.js)",
+     "answer": "the call goes on waiting after the handler (as with SA_RESTART) instead of returning -1 with EINTR; sigsuspend, pause and sigwait do end",
+     "why": "a program that installs a handler without SA_RESTART must already retry on EINTR (a device may restart some calls anyway); it sees the call finish later instead of failing once"
+    },
+    {
+     "what": "getxattr / listxattr on files of the app bundle and the system image",
+     "answer": "no attributes (ENOATTR, an empty list); setxattr and removexattr there give EPERM",
+     "why": "those files are written by the installer and the OS, never by the app; the lab does not know which attributes the installer leaves on them, so a program that reads one it did not set could see a difference"
+    }
+   ]
+  },
+  {
+   "id": "by-design",
+   "title": "libSystem families unavailable by design",
+   "note": "A call into one stops the run by name with this reason (strict mode) or answers the neutral zero and is named (tolerant mode).",
+   "source": "ios-binary/macho/libsystem/unavailable.js",
+   "rows": [
+    {
+     "what": "xpc (libxpc.dylib)",
+     "answer": "stops by name",
+     "why": "XPC and launchd connect an app to other processes (its XPC services, system daemons, launchd); the lab runs one process and has no launchd or service to connect to"
+    },
+    {
+     "what": "trace (private) (libsystem_trace.dylib)",
+     "answer": "stops by name",
+     "why": "a private interface of the unified logging system (log streaming, metrics, packs, hooks, the trace mode); apps use os_log, os_signpost and os_activity, which the lab provides"
+    },
+    {
+     "what": "network configuration (libsystem_configuration.dylib)",
+     "answer": "stops by name",
+     "why": "the device's private network configuration interfaces (DNS configuration, network interface state, configuration agents); apps use SCNetworkReachability, NWPathMonitor and getaddrinfo, which the lab provides"
+    },
+    {
+     "what": "network extension (libsystem_networkextension.dylib)",
+     "answer": "stops by name",
+     "why": "Network Extension's private interfaces (VPN and filter sessions, trackers, NECP policies) are system services the lab does not run"
+    },
+    {
+     "what": "dns-sd (libsystem_dnssd.dylib)",
+     "answer": "stops by name",
+     "why": "DNS Service Discovery (Bonjour: browsing, resolving and registering services on the local network) talks to the mDNSResponder daemon over multicast DNS, which a web page can neither run nor reach; host name resolution (getaddrinfo) and URL loading do not need it and are provided"
+    },
+    {
+     "what": "container manager (libsystem_containermanager.dylib)",
+     "answer": "stops by name",
+     "why": "the container manager is a system daemon's interface; the lab gives the app its fixed sandbox container (NSHomeDirectory, NSFileManager's directories, app group containers stop by name)"
+    },
+    {
+     "what": "corecrypto (libcorecrypto.dylib)",
+     "answer": "stops by name",
+     "why": "corecrypto is Apple's private cryptography library; apps use CommonCrypto, Security and CryptoKit, which the lab provides from open sources"
+    }
+   ]
+  },
+  {
+   "id": "frameworks",
+   "title": "System frameworks: what fails by name",
+   "note": "Every public class, function and constant exists under Apple's names; what the lab gives no working form fails by name (strict) or answers the neutral zero/nil (tolerant). Counts are members plus C functions.",
+   "source": "ios-binary/sysframeworks/COVERAGE.md",
+   "rows": [
+    {
+     "what": "Matter",
+     "answer": "0 implemented, 0 documented unavailable, 17484 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "Accelerate",
+     "answer": "37 implemented, 0 documented unavailable, 2926 fail by name",
+     "why": "only the oracle-exact vDSP functions are written; vDSP_vdivD and vDSP_vsdiv fail by name (macOS differs from one division per element)"
+    },
+    {
+     "what": "AVFoundation",
+     "answer": "99 implemented, 34 documented unavailable, 2513 fail by name",
+     "why": "both modes: an access request without NSCameraUsageDescription / NSMicrophoneUsageDescription terminates the app; a media type other than video or audio raises"
+    },
+    {
+     "what": "MetalPerformanceShaders",
+     "answer": "0 implemented, 0 documented unavailable, 2139 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "Metal",
+     "answer": "0 implemented, 2 documented unavailable, 1517 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "Intents",
+     "answer": "36 implemented, 7 documented unavailable, 1475 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "SceneKit",
+     "answer": "0 implemented, 0 documented unavailable, 1415 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "SpriteKit",
+     "answer": "0 implemented, 0 documented unavailable, 1013 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CarPlay",
+     "answer": "0 implemented, 0 documented unavailable, 775 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "MetalPerformanceShadersGraph",
+     "answer": "0 implemented, 0 documented unavailable, 771 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "AVFAudio",
+     "answer": "31 implemented, 13 documented unavailable, 731 fail by name",
+     "why": "both modes: a record-permission request without NSMicrophoneUsageDescription terminates the app; hardware values fail by name without the device identity's audio"
+    },
+    {
+     "what": "MapKit",
+     "answer": "10 implemented, 0 documented unavailable, 685 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ModelIO",
+     "answer": "0 implemented, 0 documented unavailable, 678 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreImage",
+     "answer": "76 implemented, 0 documented unavailable, 655 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CloudKit",
+     "answer": "0 implemented, 0 documented unavailable, 622 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "PassKit",
+     "answer": "0 implemented, 7 documented unavailable, 579 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "NetworkExtension",
+     "answer": "0 implemented, 1 documented unavailable, 573 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "GameKit",
+     "answer": "0 implemented, 0 documented unavailable, 564 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "MLCompute",
+     "answer": "0 implemented, 0 documented unavailable, 508 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "HealthKit",
+     "answer": "135 implemented, 16 documented unavailable, 471 fail by name",
+     "why": "both modes: an authorization request without NSHealthUpdateUsageDescription / NSHealthShareUsageDescription raises NSInvalidArgumentException; every request and query fails with HKErrorHealthDataUnavailable; a unit string with several factors on one side, and a conversion through a mole unit, fail by name"
+    },
+    {
+     "what": "AudioToolbox",
+     "answer": "0 implemented, 0 documented unavailable, 466 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreData",
+     "answer": "239 implemented, 3 documented unavailable, 434 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "MediaPlayer",
+     "answer": "0 implemented, 0 documented unavailable, 395 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "Vision",
+     "answer": "0 implemented, 0 documented unavailable, 394 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ARKit",
+     "answer": "0 implemented, 1 documented unavailable, 392 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "GameplayKit",
+     "answer": "0 implemented, 0 documented unavailable, 389 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "PDFKit",
+     "answer": "0 implemented, 0 documented unavailable, 374 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "AuthenticationServices",
+     "answer": "10 implemented, 1 documented unavailable, 344 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreMedia",
+     "answer": "29 implemented, 0 documented unavailable, 335 fail by name",
+     "why": "CMTimeMultiplyByFloat64 (numeric), ratio overflow, the CMTimeMap functions and CMTimeFoldIntoRange fail by name (the oracle differs from the exact value)"
+    },
+    {
+     "what": "TouchController",
+     "answer": "0 implemented, 0 documented unavailable, 319 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "HomeKit",
+     "answer": "0 implemented, 0 documented unavailable, 312 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "PHASE",
+     "answer": "0 implemented, 0 documented unavailable, 282 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "SensorKit",
+     "answer": "0 implemented, 0 documented unavailable, 271 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "GameController",
+     "answer": "2 implemented, 5 documented unavailable, 267 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "GLKit",
+     "answer": "0 implemented, 0 documented unavailable, 231 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreML",
+     "answer": "0 implemented, 0 documented unavailable, 226 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "JavaScriptCore",
+     "answer": "0 implemented, 0 documented unavailable, 222 fail by name",
+     "why": "every API fails by name (no JavaScript engine is shipped, owner's decision)"
+    },
+    {
+     "what": "CoreMIDI",
+     "answer": "0 implemented, 0 documented unavailable, 220 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "VideoToolbox",
+     "answer": "0 implemented, 0 documented unavailable, 214 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "PencilKit",
+     "answer": "0 implemented, 0 documented unavailable, 196 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CryptoTokenKit",
+     "answer": "0 implemented, 0 documented unavailable, 187 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "EventKit",
+     "answer": "5 implemented, 0 documented unavailable, 180 fail by name",
+     "why": "both modes: an access request without its full-access usage string terminates the app"
+    },
+    {
+     "what": "AVKit",
+     "answer": "0 implemented, 0 documented unavailable, 156 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "Accessibility",
+     "answer": "0 implemented, 0 documented unavailable, 156 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreText",
+     "answer": "34 implemented, 0 documented unavailable, 153 fail by name",
+     "why": "the font manager for fonts the app registers, CTFonts and font descriptors of them and of font files (measured on Mac Catalyst, ../uikit/tests/apps/uikit-fonts); text layout and installed fonts fail by name"
+    },
+    {
+     "what": "Cinematic",
+     "answer": "0 implemented, 0 documented unavailable, 150 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "MetalFX",
+     "answer": "0 implemented, 0 documented unavailable, 136 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreMotion",
+     "answer": "25 implemented, 44 documented unavailable, 135 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "BrowserEngineKit",
+     "answer": "0 implemented, 0 documented unavailable, 135 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CallKit",
+     "answer": "4 implemented, 2 documented unavailable, 117 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ExposureNotification",
+     "answer": "0 implemented, 0 documented unavailable, 117 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ImageCaptureCore",
+     "answer": "0 implemented, 0 documented unavailable, 113 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "NaturalLanguage",
+     "answer": "0 implemented, 0 documented unavailable, 104 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "OpenAL",
+     "answer": "0 implemented, 0 documented unavailable, 93 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "VideoSubscriberAccount",
+     "answer": "0 implemented, 0 documented unavailable, 92 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "MetalKit",
+     "answer": "0 implemented, 0 documented unavailable, 91 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "Messages",
+     "answer": "0 implemented, 0 documented unavailable, 90 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "AccessorySetupKit",
+     "answer": "0 implemented, 0 documented unavailable, 86 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "Symbols",
+     "answer": "0 implemented, 0 documented unavailable, 86 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ClassKit",
+     "answer": "0 implemented, 0 documented unavailable, 85 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "IOKit",
+     "answer": "0 implemented, 0 documented unavailable, 84 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "IOSurface",
+     "answer": "0 implemented, 0 documented unavailable, 83 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "GSS",
+     "answer": "0 implemented, 0 documented unavailable, 82 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreNFC",
+     "answer": "0 implemented, 1 documented unavailable, 79 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "FileProvider",
+     "answer": "0 implemented, 0 documented unavailable, 75 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "Speech",
+     "answer": "4 implemented, 3 documented unavailable, 72 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreBluetooth",
+     "answer": "13 implemented, 16 documented unavailable, 71 fail by name",
+     "why": "both modes: a manager made without NSBluetoothAlwaysUsageDescription terminates the app"
+    },
+    {
+     "what": "AddressBook",
+     "answer": "0 implemented, 0 documented unavailable, 71 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ScreenCaptureKit",
+     "answer": "0 implemented, 0 documented unavailable, 71 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "BackgroundAssets",
+     "answer": "0 implemented, 0 documented unavailable, 68 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "SharedWithYou",
+     "answer": "0 implemented, 0 documented unavailable, 67 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "SharedWithYouCore",
+     "answer": "0 implemented, 0 documented unavailable, 65 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreHaptics",
+     "answer": "1 implemented, 0 documented unavailable, 63 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ReplayKit",
+     "answer": "0 implemented, 0 documented unavailable, 58 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreVideo",
+     "answer": "28 implemented, 7 documented unavailable, 56 fail by name",
+     "why": "planar formats and layout-changing attributes fail by name at creation (tolerant: success with a NULL buffer)"
+    },
+    {
+     "what": "AutomaticAssessmentConfiguration",
+     "answer": "0 implemented, 0 documented unavailable, 56 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "NearbyInteraction",
+     "answer": "0 implemented, 0 documented unavailable, 56 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ShazamKit",
+     "answer": "0 implemented, 0 documented unavailable, 54 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "BrowserKit",
+     "answer": "0 implemented, 0 documented unavailable, 52 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "DeviceDiscoveryExtension",
+     "answer": "0 implemented, 0 documented unavailable, 52 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "MultipeerConnectivity",
+     "answer": "0 implemented, 0 documented unavailable, 51 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "AddressBookUI",
+     "answer": "0 implemented, 0 documented unavailable, 50 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "Social",
+     "answer": "0 implemented, 0 documented unavailable, 47 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "AssetsLibrary",
+     "answer": "0 implemented, 0 documented unavailable, 46 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "PhotosUI",
+     "answer": "22 implemented, 1 documented unavailable, 41 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ColorSync",
+     "answer": "0 implemented, 0 documented unavailable, 39 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "MediaAccessibility",
+     "answer": "0 implemented, 0 documented unavailable, 37 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ExternalAccessory",
+     "answer": "0 implemented, 0 documented unavailable, 35 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "WatchConnectivity",
+     "answer": "0 implemented, 1 documented unavailable, 32 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "SoundAnalysis",
+     "answer": "0 implemented, 0 documented unavailable, 31 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "QuickLookThumbnailing",
+     "answer": "0 implemented, 0 documented unavailable, 30 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreAudioKit",
+     "answer": "0 implemented, 0 documented unavailable, 28 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "IdentityLookup",
+     "answer": "0 implemented, 0 documented unavailable, 28 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "Accounts",
+     "answer": "0 implemented, 0 documented unavailable, 27 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "EventKitUI",
+     "answer": "0 implemented, 0 documented unavailable, 27 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "AVRouting",
+     "answer": "0 implemented, 0 documented unavailable, 26 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ContactsUI",
+     "answer": "2 implemented, 0 documented unavailable, 26 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ScreenTime",
+     "answer": "0 implemented, 0 documented unavailable, 25 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "LinkPresentation",
+     "answer": "1 implemented, 1 documented unavailable, 23 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ThreadNetwork",
+     "answer": "0 implemented, 0 documented unavailable, 23 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "QuickLook",
+     "answer": "9 implemented, 1 documented unavailable, 22 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "DataDetection",
+     "answer": "0 implemented, 0 documented unavailable, 22 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "BackgroundTasks",
+     "answer": "14 implemented, 1 documented unavailable, 20 fail by name",
+     "why": "both modes: registering an identifier not in BGTaskSchedulerPermittedIdentifiers raises NSInternalInconsistencyException"
+    },
+    {
+     "what": "AVSystemRouting",
+     "answer": "0 implemented, 0 documented unavailable, 20 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "PushToTalk",
+     "answer": "0 implemented, 0 documented unavailable, 19 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "SensitiveContentAnalysis",
+     "answer": "0 implemented, 0 documented unavailable, 19 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "MediaSetup",
+     "answer": "0 implemented, 0 documented unavailable, 18 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "OpenGLES",
+     "answer": "0 implemented, 0 documented unavailable, 18 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "Twitter",
+     "answer": "0 implemented, 0 documented unavailable, 17 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "GameSave",
+     "answer": "0 implemented, 0 documented unavailable, 15 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "IntentsUI",
+     "answer": "0 implemented, 0 documented unavailable, 15 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreServices",
+     "answer": "0 implemented, 0 documented unavailable, 11 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "PushKit",
+     "answer": "0 implemented, 0 documented unavailable, 11 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "SafetyKit",
+     "answer": "0 implemented, 0 documented unavailable, 11 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "SecurityUI",
+     "answer": "0 implemented, 0 documented unavailable, 10 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "BrowserEngineCore",
+     "answer": "0 implemented, 0 documented unavailable, 9 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreSpotlight",
+     "answer": "38 implemented, 10 documented unavailable, 8 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreLocationUI",
+     "answer": "0 implemented, 0 documented unavailable, 8 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "MediaToolbox",
+     "answer": "0 implemented, 0 documented unavailable, 7 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "FileProviderUI",
+     "answer": "0 implemented, 0 documented unavailable, 6 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "SystemExtensions",
+     "answer": "0 implemented, 0 documented unavailable, 6 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "VisionKit",
+     "answer": "0 implemented, 0 documented unavailable, 6 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ExtensionKit",
+     "answer": "0 implemented, 0 documented unavailable, 5 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "IdentityLookupUI",
+     "answer": "0 implemented, 0 documented unavailable, 5 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "LinkSecurity",
+     "answer": "0 implemented, 0 documented unavailable, 5 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "OSLog",
+     "answer": "20 implemented, 0 documented unavailable, 4 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "StateReporting",
+     "answer": "0 implemented, 0 documented unavailable, 4 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "BusinessChat",
+     "answer": "0 implemented, 0 documented unavailable, 3 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "HealthKitUI",
+     "answer": "0 implemented, 0 documented unavailable, 3 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "AppClip",
+     "answer": "0 implemented, 0 documented unavailable, 2 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "NotificationCenter",
+     "answer": "0 implemented, 0 documented unavailable, 2 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "ClockKit",
+     "answer": "0 implemented, 0 documented unavailable, 1 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "CoreAudio",
+     "answer": "0 implemented, 0 documented unavailable, 1 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "AdServices",
+     "answer": "0 implemented, 1 documented unavailable, 0 fail by name",
+     "why": "the common rule"
+    },
+    {
+     "what": "MetricKit",
+     "answer": "9 implemented, 2 documented unavailable, 0 fail by name",
+     "why": "the common rule"
+    }
+   ]
+  },
+  {
+   "id": "decisions",
+   "title": "By decision of the lab",
+   "note": "Standing rules and owner decisions that no engine list carries.",
+   "source": "CLAUDE.md, \"Never protect-bypass or fake\"; the owners' decisions of 2026-11-27",
+   "rows": [
+    {
+     "what": "SF Symbols",
+     "answer": "a reported placeholder",
+     "why": "Apple's symbol glyphs are never shipped"
+    },
+    {
+     "what": "System fonts and artwork",
+     "answer": "not shipped; the lab draws with its own measured metrics",
+     "why": "Apple's proprietary fonts and artwork are never shipped or loaded"
+    },
+    {
+     "what": "Liquid Glass and system materials",
+     "answer": "drawn as the opaque result measured on the iOS reference, and reported",
+     "why": "a GPU-free page cannot blur what is behind; dark mode and container merging are listed as not yet measured where they are"
+    },
+    {
+     "what": "Media decoding (audio, video, images other than the lab's decoders)",
+     "answer": "no decoder: players and assets load as real objects whose loads fail with the decoder-not-found error",
+     "why": "no media decoder is shipped"
+    },
+    {
+     "what": "JavaScriptCore (JSContext, JSValue)",
+     "answer": "the classes exist and fail by name",
+     "why": "no JavaScript engine is shipped to stand in for JavaScriptCore (owner decision 2026-11-27)"
+    },
+    {
+     "what": "WKWebView and SFSafariViewController",
+     "answer": "shown by the page's own browser in a sandboxed iframe; script bridges, cookies shared with the app and content the host refuses to frame fail by name",
+     "why": "WebKit is LGPL and is not built in (owner decision 2026-11-27)"
+    },
+    {
+     "what": "Encrypted (App Store) binaries",
+     "answer": "refused by name",
+     "why": "the lab never runs or decrypts FairPlay binaries"
+    },
+    {
+     "what": "Protections an app applies to its own data or code",
+     "answer": "never bypassed, stubbed or special-cased",
+     "why": "the app runs as it is"
+    },
+    {
+     "what": "Network",
+     "answer": "what a browser can carry: http and https through fetch, WebSockets; no raw sockets, no custom headers on a WebSocket, no cookie jar of the app, redirects followed by the browser",
+     "why": "a static page and its Workers; the Network panel names each case"
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Mobile Browser Lab — Unified Android APK & iOS IPA/APP execution studio. Run natively via zero-install curl or directly in the browser.">
+  <title>Mobile Browser Lab — Android &amp; iOS Studio</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0f17'/%3E%3Crect x='6' y='5' width='10' height='22' rx='3' fill='none' stroke='%233ddc84' stroke-width='2.2'/%3E%3Crect x='16' y='5' width='10' height='22' rx='3' fill='none' stroke='%2338bdf8' stroke-width='2.2'/%3E%3Ccircle cx='11' cy='23' r='1' fill='%233ddc84'/%3E%3Cline x1='19' y1='23' x2='23' y2='23' stroke='%2338bdf8' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body data-active-platform="android" data-view-mode="single" data-exec-mode="probing">
+
+  <!-- Full-Window Drag-and-Drop Overlay -->
+  <div id="global-drop-overlay" class="global-drop-overlay" hidden aria-hidden="true">
+    <div class="global-drop-card">
+      <div class="drop-dual-icons">
+        <span class="icon-pill icon-android" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="28" height="28"><path fill="currentColor" d="M17.6 9.48l1.84-3.18c.16-.31.04-.69-.26-.85-.29-.15-.65-.06-.83.22l-1.88 3.24a11.463 11.463 0 00-8.94 0L5.65 5.67c-.19-.29-.58-.38-.87-.2-.28.18-.37.54-.22.83L6.4 9.48A10.78 10.78 0 001 18h22a10.78 10.78 0 00-5.4-8.52zM7 15.25a1.25 1.25 0 110-2.5 1.25 1.25 0 010 2.5zm10 0a1.25 1.25 0 110-2.5 1.25 1.25 0 010 2.5z"/></svg>
+        </span>
+        <span class="icon-pill icon-ios" aria-hidden="true">
+          <svg viewBox="0 0 384 512" width="22" height="26"><path fill="currentColor" d="M318.7 268.7c-.2-36.7 16.4-64.4 50-84.8-18.8-26.9-47.2-41.7-84.7-44.6-35.5-2.8-74.3 20.7-88.5 20.7-15 0-49.4-19.7-76.4-19.7C63.3 141.2 4 184.8 4 273.5q0 39.3 14.4 81.2c12.8 36.7 59 126.7 107.2 125.2 25.2-.6 43-17.9 75.8-17.9 31.8 0 48.3 17.9 76.4 17.9 48.6-.7 90.4-82.5 102.6-119.3-65.2-30.7-61.7-90-61.7-91.9zm-56.6-164.2c27.3-32.4 24.8-61.9 24-72.5-24.1 1.4-52 16.4-67.9 34.9-17.5 19.8-27.8 44.3-25.6 71.9 26.1 2 49.9-11.4 69.5-34.3z"/></svg>
+        </span>
+      </div>
+      <h2>Drop Android APK or iOS IPA / APP</h2>
+      <p>Auto-detects <code>.apk</code>, <code>.ipa</code>, <code>.app.zip</code>, <code>.zip</code>, or Mach-O binaries and boots immediately.</p>
+    </div>
+  </div>
+
+  <!-- Top Studio Header -->
+  <header class="topbar" role="banner">
+    <div class="topbar-left">
+      <a href="./" class="brand" aria-label="Mobile Browser Lab">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="28" height="28">
+            <rect x="3" y="4" width="12" height="24" rx="3.2" fill="rgba(61,220,132,0.12)" stroke="#3ddc84" stroke-width="1.8"/>
+            <rect x="17" y="4" width="12" height="24" rx="3.2" fill="rgba(56,189,248,0.12)" stroke="#38bdf8" stroke-width="1.8"/>
+            <circle cx="9" cy="24" r="1.2" fill="#3ddc84"/>
+            <line x1="20.5" y1="24" x2="25.5" y2="24" stroke="#38bdf8" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <strong>Mobile Browser Lab</strong>
+          <span class="brand-sub">Android <span class="dot-sep">·</span> iOS</span>
+        </span>
+      </a>
+    </div>
+
+    <div class="topbar-center">
+      <div class="segmented-switcher" role="tablist" aria-label="Platform view mode">
+        <button type="button" class="seg-btn is-active" id="view-btn-android" data-view="android" data-testid="view-android" role="tab" aria-selected="true">
+          <svg class="plat-svg android" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M17.6 9.48l1.84-3.18c.16-.31.04-.69-.26-.85-.29-.15-.65-.06-.83.22l-1.88 3.24a11.463 11.463 0 00-8.94 0L5.65 5.67c-.19-.29-.58-.38-.87-.2-.28.18-.37.54-.22.83L6.4 9.48A10.78 10.78 0 001 18h22a10.78 10.78 0 00-5.4-8.52zM7 15.25a1.25 1.25 0 110-2.5 1.25 1.25 0 010 2.5zm10 0a1.25 1.25 0 110-2.5 1.25 1.25 0 010 2.5z"/></svg>
+          <span>Android</span>
+          <span class="session-dot" id="dot-android" hidden></span>
+        </button>
+        <button type="button" class="seg-btn" id="view-btn-ios" data-view="ios" data-testid="view-ios" role="tab" aria-selected="false">
+          <svg class="plat-svg ios" viewBox="0 0 384 512" width="12" height="15" aria-hidden="true"><path fill="currentColor" d="M318.7 268.7c-.2-36.7 16.4-64.4 50-84.8-18.8-26.9-47.2-41.7-84.7-44.6-35.5-2.8-74.3 20.7-88.5 20.7-15 0-49.4-19.7-76.4-19.7C63.3 141.2 4 184.8 4 273.5q0 39.3 14.4 81.2c12.8 36.7 59 126.7 107.2 125.2 25.2-.6 43-17.9 75.8-17.9 31.8 0 48.3 17.9 76.4 17.9 48.6-.7 90.4-82.5 102.6-119.3-65.2-30.7-61.7-90-61.7-91.9zm-56.6-164.2c27.3-32.4 24.8-61.9 24-72.5-24.1 1.4-52 16.4-67.9 34.9-17.5 19.8-27.8 44.3-25.6 71.9 26.1 2 49.9-11.4 69.5-34.3z"/></svg>
+          <span>iOS</span>
+          <span class="session-dot" id="dot-ios" hidden></span>
+        </button>
+        <button type="button" class="seg-btn" id="view-btn-split" data-view="split" data-testid="view-split" role="tab" aria-selected="false" title="Run Android and iOS side-by-side">
+          <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><rect x="2" y="3" width="6.5" height="14" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="11.5" y="3" width="6.5" height="14" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          <span>Split View</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <!-- Dynamic Mode Badge: Native Host Turbo OR Browser Mode -->
+      <button type="button" id="mode-badge-btn" class="mode-pill mode-probing" data-testid="mode-badge" title="Execution engine status — click to configure or launch locally">
+        <span class="mode-pulse" aria-hidden="true"></span>
+        <span class="mode-label" id="mode-badge-label">Detecting Engine…</span>
+        <span class="mode-meta" id="mode-badge-meta"></span>
+      </button>
+
+      <!-- Always-accessible Zero-Install curl launcher -->
+      <button type="button" id="open-curl-modal-btn" class="btn-curl-launch" data-testid="open-curl-modal">
+        <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3.5 5.5l4.5 4.5-4.5 4.5M10 14.5h6.5"/></svg>
+        <span>Run Locally via curl</span>
+      </button>
+
+      <button type="button" id="toggle-inspector-btn" class="icon-btn" data-testid="toggle-inspector" aria-pressed="true" title="Toggle Inspector &amp; Telemetry Drawer">
+        <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><line x1="12" y1="3.5" x2="12" y2="16.5" stroke="currentColor" stroke-width="1.6"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Studio Workspace -->
+  <main class="studio-layout" id="studio-layout">
+
+    <!-- Left Rail: Dropzone, Demo Shelf, Quick Curl -->
+    <aside class="rail-left" aria-label="App launcher and demos">
+      <section class="panel-card dropzone-card">
+        <div class="panel-head">
+          <h2>Launch App</h2>
+          <span class="chip-subtle">Auto-detect</span>
+        </div>
+
+        <label id="file-dropzone" class="dropzone" for="unified-file-input" data-testid="dropzone">
+          <div class="dropzone-icons" aria-hidden="true">
+            <span class="dz-badge android">APK</span>
+            <span class="dz-plus">+</span>
+            <span class="dz-badge ios">IPA</span>
+          </div>
+          <strong class="dz-title">Drop .apk, .ipa, or .app.zip</strong>
+          <span class="dz-sub">or <span class="dz-link">browse files</span></span>
+          <span class="dz-formats">.apk · .ipa · .app.zip · .zip</span>
+        </label>
+        <input id="unified-file-input" type="file" accept=".apk,.ipa,.zip,.aab,.apks,.xapk,.app" class="sr-only" data-testid="file-input">
+        <input id="app-folder-input" type="file" webkitdirectory class="sr-only">
+
+        <div class="dropzone-actions">
+          <button type="button" id="pick-file-btn" class="btn-subtle btn-sm">Choose File</button>
+          <button type="button" id="pick-folder-btn" class="btn-subtle btn-sm" title="Pick an unpacked macOS/iOS .app directory">Folder (.app)</button>
+        </div>
+      </section>
+
+      <!-- Instant Demo Shelf -->
+      <section class="panel-card demos-card">
+        <div class="panel-head">
+          <h2>Instant Demos</h2>
+          <div class="demo-filter-pills" role="group" aria-label="Filter demos by platform">
+            <button type="button" class="filter-pill is-active" data-demo-filter="all">All</button>
+            <button type="button" class="filter-pill android" data-demo-filter="android">Android</button>
+            <button type="button" class="filter-pill ios" data-demo-filter="ios">iOS</button>
+          </div>
+        </div>
+        <div id="demo-shelf" class="demo-shelf" data-testid="demo-shelf">
+          <div class="demo-skeleton">Loading demos…</div>
+        </div>
+      </section>
+
+      <!-- Active Sessions Mini List -->
+      <section class="panel-card sessions-card" id="sessions-card" hidden>
+        <div class="panel-head">
+          <h2>Running Sessions</h2>
+          <button type="button" id="stop-all-btn" class="btn-ghost-xs">Stop All</button>
+        </div>
+        <div id="sessions-list" class="sessions-list"></div>
+      </section>
+
+      <!-- Compact Zero-Install curl Strip -->
+      <section class="panel-card curl-mini-card" id="curl-mini-card">
+        <div class="curl-mini-head">
+          <span class="curl-mini-title">
+            <svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3.5 5.5l4.5 4.5-4.5 4.5M10 14.5h6.5"/></svg>
+            Zero-Install Native Engine
+          </span>
+          <button type="button" id="curl-mini-more" class="link-btn">Docker &amp; flags</button>
+        </div>
+        <div class="curl-mini-cmd">
+          <code id="curl-mini-code">curl -fsSL …/run.sh | sh</code>
+          <button type="button" id="curl-mini-copy" class="copy-icon-btn" title="Copy command" aria-label="Copy curl command">
+            <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><rect x="7" y="7" width="9" height="10" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5 13H4.6A1.6 1.6 0 0 1 3 11.4V4.6A1.6 1.6 0 0 1 4.6 3h6.8A1.6 1.6 0 0 1 13 4.6V5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          </button>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Center Stage: Phone Viewports (Single or Side-by-Side Split View) -->
+    <section class="stage-center" id="stage-center" aria-label="Device viewport stage">
+      <!-- Browser Mode Banner (shown only in static browser mode) -->
+      <div id="browser-mode-banner" class="browser-mode-banner" hidden>
+        <div class="banner-info">
+          <span class="banner-dot"></span>
+          <span><strong>Browser Mode</strong> — Running in-tab WebAssembly. Launch the local host engine with one command for native multi-core speed &amp; zero CORS.</span>
+        </div>
+        <button type="button" id="banner-unlock-btn" class="btn-unlock">Unlock Native Speed</button>
+      </div>
+
+      <!-- Device Slots Container -->
+      <div class="stage-slots" id="stage-slots" data-testid="stage-slots">
+        <div class="device-slot" id="slot-android" data-platform="android" data-testid="slot-android"></div>
+        <div class="device-slot" id="slot-ios" data-platform="ios" data-testid="slot-ios" hidden></div>
+      </div>
+    </section>
+
+    <!-- Right Rail: Inspector, Telemetry HUD & Live Console -->
+    <aside class="rail-right" id="inspector-drawer" aria-label="Inspector and telemetry">
+      <!-- Telemetry HUD -->
+      <section class="panel-card telemetry-card">
+        <div class="panel-head">
+          <h2>Telemetry HUD</h2>
+          <span id="hud-platform-pill" class="chip-plat android">Android</span>
+        </div>
+
+        <!-- Live FPS + Sparkline -->
+        <div class="fps-hero">
+          <div class="fps-readout">
+            <span class="fps-number" id="hud-fps" data-testid="hud-fps">0</span>
+            <span class="fps-unit">FPS</span>
+          </div>
+          <canvas id="fps-sparkline" class="fps-sparkline" width="160" height="40" aria-hidden="true"></canvas>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric-tile">
+            <span class="metric-label">Boot Time</span>
+            <span class="metric-val" id="hud-boot" data-testid="hud-boot">—</span>
+          </div>
+          <div class="metric-tile">
+            <span class="metric-label">Frame Render</span>
+            <span class="metric-val" id="hud-frame-ms" data-testid="hud-frame-ms">—</span>
+          </div>
+          <div class="metric-tile">
+            <span class="metric-label">Memory</span>
+            <span class="metric-val" id="hud-memory">—</span>
+          </div>
+          <div class="metric-tile">
+            <span class="metric-label">Frames</span>
+            <span class="metric-val" id="hud-frames">0</span>
+          </div>
+          <div class="metric-tile metric-wide">
+            <span class="metric-label">Transport / Engine</span>
+            <span class="metric-val metric-mono" id="hud-transport" data-testid="hud-transport">Idle</span>
+          </div>
+          <div class="metric-tile metric-wide" id="hud-host-tile">
+            <span class="metric-label">Host Machine</span>
+            <span class="metric-val metric-mono" id="hud-host">Browser Sandbox</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Device Quick Actions & Keyboard Bridge -->
+      <section class="panel-card actions-card">
+        <div class="panel-head">
+          <h2>Device Actions</h2>
+          <span id="hud-active-app" class="chip-subtle truncate">No app running</span>
+        </div>
+        <div class="action-buttons-row">
+          <button type="button" id="act-screenshot" class="btn-action primary" data-testid="btn-screenshot" title="Download PNG screenshot of active device">
+            <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M3 6.5A1.5 1.5 0 0 1 4.5 5h2l1.2-1.8h4.6L13.5 5h2A1.5 1.5 0 0 1 17 6.5v8A1.5 1.5 0 0 1 15.5 16h-11A1.5 1.5 0 0 1 3 14.5v-8z"/><circle cx="10" cy="10.5" r="2.7" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+            <span>Screenshot</span>
+          </button>
+          <button type="button" id="act-back" class="btn-action" title="Send Back event">Back</button>
+          <button type="button" id="act-home" class="btn-action" title="Send Home event">Home</button>
+          <button type="button" id="act-refresh" class="btn-action" title="Request fresh frame">Refresh</button>
+        </div>
+        <form id="key-send-form" class="key-send-row" autocomplete="off">
+          <input type="text" id="key-send-input" class="input-dark" placeholder="Type text &amp; press Enter to send keys…" aria-label="Send text to device">
+          <button type="submit" class="btn-subtle btn-sm">Send</button>
+        </form>
+      </section>
+
+      <!-- Live Logcat / OSLog / Runtime Viewer -->
+      <section class="panel-card logs-card">
+        <div class="panel-head">
+          <h2>Console <span class="log-sub-hint">Logcat · OSLog</span></h2>
+          <div class="log-head-actions">
+            <button type="button" id="log-copy-btn" class="btn-ghost-xs" title="Copy visible logs">Copy</button>
+            <button type="button" id="log-clear-btn" class="btn-ghost-xs" title="Clear console">Clear</button>
+          </div>
+        </div>
+        <div class="log-toolbar">
+          <select id="log-platform-filter" class="select-xs" aria-label="Filter logs by platform">
+            <option value="all">All</option>
+            <option value="android">Android</option>
+            <option value="ios">iOS</option>
+            <option value="system">System</option>
+          </select>
+          <select id="log-level-filter" class="select-xs" aria-label="Filter logs by level">
+            <option value="all">All levels</option>
+            <option value="info">Info</option>
+            <option value="warn">Warn</option>
+            <option value="error">Error</option>
+          </select>
+          <input type="search" id="log-search-input" class="input-xs" placeholder="Filter…" aria-label="Search logs">
+        </div>
+        <div id="log-viewer" class="log-viewer" role="log" aria-live="polite" data-testid="log-viewer">
+          <div class="log-empty">Runtime events, Logcat, and OSLog entries will appear here.</div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- Zero-Install curl Launcher & Local Native Connector Modal -->
+  <div id="curl-modal-backdrop" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="curl-modal-title" data-testid="curl-modal">
+    <div class="modal-dialog">
+      <header class="modal-header">
+        <div class="modal-title-group">
+          <span class="modal-badge">ZERO-INSTALL NATIVE ENGINE</span>
+          <h2 id="curl-modal-title">Run Mobile Browser Lab Locally via <code>curl</code></h2>
+          <p class="modal-subtitle">Boot Android APKs &amp; iOS IPAs natively on macOS, Linux, or Docker with zero prerequisites — no global install, no sudo, no browser tab limits.</p>
+        </div>
+        <button type="button" id="curl-modal-close" class="modal-close-btn" aria-label="Close modal" data-testid="curl-modal-close">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </header>
+
+      <div class="modal-body">
+        <!-- Command Category Tabs -->
+        <div class="curl-tabs" role="tablist" aria-label="Launch options">
+          <button type="button" class="curl-tab is-active" data-curl-tab="instant" role="tab" aria-selected="true">macOS / Linux</button>
+          <button type="button" class="curl-tab" data-curl-tab="app" role="tab" aria-selected="false">Run APK / IPA</button>
+          <button type="button" class="curl-tab" data-curl-tab="ephemeral" role="tab" aria-selected="false">Ephemeral</button>
+          <button type="button" class="curl-tab" data-curl-tab="docker" role="tab" aria-selected="false">Linux Docker</button>
+          <button type="button" class="curl-tab" data-curl-tab="headless" role="tab" aria-selected="false">Headless / CI</button>
+        </div>
+
+        <!-- Command Panes -->
+        <div id="curl-command-list" class="curl-command-list"></div>
+
+        <!-- Connect to Local Native Engine Section -->
+        <div class="native-connect-box">
+          <div class="native-connect-head">
+            <div>
+              <h3>Connect to Local Native Engine</h3>
+              <p>Already ran the <code>curl</code> command in your terminal? Connect this browser tab directly to your local host engine over HTTP + Binary WebSocket.</p>
+            </div>
+            <span id="connect-status-pill" class="connect-pill">Disconnected</span>
+          </div>
+          <form id="native-connect-form" class="native-connect-form">
+            <input type="url" id="native-url-input" class="input-dark" value="http://127.0.0.1:8787" placeholder="http://127.0.0.1:8787" aria-label="Local native engine URL" data-testid="native-url-input">
+            <button type="submit" id="native-connect-btn" class="btn-connect" data-testid="native-connect-btn">Connect</button>
+            <button type="button" id="native-disconnect-btn" class="btn-subtle" hidden>Disconnect</button>
+          </form>
+          <div id="native-connect-feedback" class="connect-feedback" role="status" aria-live="polite"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Container -->
+  <div id="toast-root" class="toast-root" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

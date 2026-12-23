@@ -1,0 +1,12 @@
+/* Player frame: only the emulated device, no lab chrome. The host page decides the iframe size; the device scales to fit it. */
+html,body.player-frame{margin:0;height:100%;background:transparent;overflow:hidden}
+.player-stage{position:fixed;inset:0;width:auto!important;height:auto!important;min-height:0!important;max-height:none!important;display:flex;align-items:center;justify-content:center;padding:0;margin:0;background:transparent!important;border:0!important;border-radius:0!important}
+.player-stage .android-device{margin:0;border:0!important;border-radius:0!important;box-shadow:none!important;background:transparent!important}
+.player-stage .android-screen{border-radius:0!important}
+.player-status{position:absolute;left:0;right:0;bottom:6px;text-align:center;font:12px/1.4 system-ui,sans-serif;color:#818898;pointer-events:none}
+.player-status[hidden]{display:none}
+.player-error{position:absolute;left:12px;right:12px;bottom:12px;max-height:45%;overflow:auto;background:#fff1f1;color:#7a1f1f;border:1px solid #f0b4b4;border-radius:10px;padding:10px 12px;font:12px/1.45 system-ui,sans-serif;z-index:20}
+.player-error-copy{margin-top:8px;font:inherit;padding:4px 10px;border-radius:6px;border:1px solid currentColor;background:transparent;color:inherit;cursor:pointer}
+.player-error-report{margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.4 ui-monospace,monospace;user-select:all}
+.player-error p{margin:4px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+:root[data-theme=dark] .player-error,.player-frame[data-host-theme=dark] .player-error{background:#3a1d1d;color:#ffd6d6;border-color:#6b3030}

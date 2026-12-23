@@ -1,0 +1,359 @@
+{
+ "format": "ios-status-bar-metrics",
+ "version": 1,
+ "device": {
+  "model": "iPhone 17",
+  "width": 402,
+  "height": 874,
+  "scale": 3,
+  "systemVersion": "27.0",
+  "statusBarHeight": 62
+ },
+ "method": "tools/measure-status-bar.mjs over tools/capture-status-bar-refs.sh screenshots (xcrun simctl io screenshot, 1206 x 2622; status bar overrides from simctl status_bar) and the other fronts' reference screenshots; numbers in points = pixels / 3; sub-pixel edges from antialiasing coverage; see the header of the script for each shape.",
+ "caveats": [
+  "simctl screenshots do not contain the Dynamic Island (its box is the published 126 x 37 pt, top 11, already used by the page; not measured)",
+  "portrait only; landscape and the other device presets are NOT measured (the page labels them)",
+  "shapes are fitted outlines, not Apple artwork: bars and body/cap are rounded rectangles, Wi-Fi is three concentric arcs + a sector fitted to the pixels, the bolt is a polygon through the measured mask"
+ ],
+ "time": {
+  "text": "09:41",
+  "ink": {
+   "x": 52.42,
+   "y": 26,
+   "right": 96.33,
+   "bottom": 38.67,
+   "w": 43.91,
+   "h": 12.67
+  },
+  "inkDark": {
+   "x": 52.42,
+   "y": 26,
+   "right": 96.33,
+   "bottom": 38.67
+  },
+  "baselineY": 38.67,
+  "centerX": 74.38,
+  "fontFit": [
+   "18.0 medium ink width 44.17427857725124",
+   "17.0 bold ink width 44.3759765625",
+   "19.0 regular ink width 44.89567792415619",
+   "17.0 semibold ink width 42.875922441482544"
+  ],
+  "note": "two-digit hour (09:41, 01:01) in the simulator's 24-hour locale; the page uses the system-ui stack: SF on Apple devices, another face elsewhere (not scaled to the measured width)",
+  "spread": [
+   {
+    "file": "battery100-light.png",
+    "x": 52.42,
+    "y": 26,
+    "right": 96.33,
+    "bottom": 38.67,
+    "groups": 4
+   },
+   {
+    "file": "charged100-light.png",
+    "x": 52.42,
+    "y": 26,
+    "right": 96.33,
+    "bottom": 38.67,
+    "groups": 4
+   },
+   {
+    "file": "time1009-light.png",
+    "x": 51.27,
+    "y": 26,
+    "right": 97.5,
+    "bottom": 38.67,
+    "groups": 4
+   },
+   {
+    "file": "time101-light.png",
+    "x": 53.75,
+    "y": 26,
+    "right": 94.67,
+    "bottom": 38.67,
+    "groups": 4
+   },
+   {
+    "file": "time1201-light.png",
+    "x": 52.94,
+    "y": 26,
+    "right": 94.33,
+    "bottom": 38.67,
+    "groups": 4
+   },
+   {
+    "file": "01-text-light.png",
+    "x": 52.42,
+    "y": 26,
+    "right": 96.33,
+    "bottom": 38.67,
+    "groups": 4
+   },
+   {
+    "file": "03-counter-light.png",
+    "x": 52.42,
+    "y": 26,
+    "right": 96.33,
+    "bottom": 38.67,
+    "groups": 4
+   },
+   {
+    "file": "browse-list-dark.png",
+    "x": 52.42,
+    "y": 26,
+    "right": 96.33,
+    "bottom": 38.67,
+    "groups": 4
+   },
+   {
+    "file": "home-top-light.png",
+    "x": 52.42,
+    "y": 26,
+    "right": 96.33,
+    "bottom": 38.67,
+    "groups": 4
+   },
+   {
+    "file": "home-top-dark.png",
+    "x": 52.42,
+    "y": 26,
+    "right": 96.33,
+    "bottom": 38.67,
+    "groups": 4
+   }
+  ]
+ },
+ "signal": {
+  "bars": [
+   {
+    "x": 284.67,
+    "y": 33.17,
+    "w": 3.5,
+    "h": 6.5,
+    "right": 288.17,
+    "bottom": 39.66,
+    "r": 1.7
+   },
+   {
+    "x": 290.33,
+    "y": 31.02,
+    "w": 3.5,
+    "h": 8.62,
+    "right": 293.83,
+    "bottom": 39.65,
+    "r": 1.65
+   },
+   {
+    "x": 296,
+    "y": 28.5,
+    "w": 3.5,
+    "h": 11.16,
+    "right": 299.5,
+    "bottom": 39.66,
+    "r": 1.7
+   },
+   {
+    "x": 301.67,
+    "y": 26.02,
+    "w": 3.5,
+    "h": 13.62,
+    "right": 305.17,
+    "bottom": 39.65,
+    "r": 1.65
+   }
+  ],
+  "count": 4,
+  "gap": 2.16,
+  "bottom": 39.66,
+  "inactiveColor": "#bfbfbf",
+  "inactiveAlpha": 0.25,
+  "cellular": {
+   "absentShift": {
+    "wifi": -16.74,
+    "battery": -14.67
+   },
+   "noneLayout": "with the cellular indicator absent the Wi-Fi + battery group moves: wifi {\"x\":298.33,\"right\":317.4}, battery right 352.33"
+  }
+ },
+ "wifi": {
+  "ink": {
+   "x": 315.07,
+   "y": 27.52,
+   "right": 330.4,
+   "bottom": 39.51,
+   "w": 15.33,
+   "h": 11.99
+  },
+  "fit": {
+   "cx": 322.65,
+   "cy": 39.71,
+   "R1": 4.23,
+   "R2": 9.21,
+   "R3": 14.17,
+   "thickness": 2.63,
+   "halfAngle": 0.79,
+   "iou": 0.98
+  },
+  "dimAlpha": 0.25,
+  "dimColor": "#bfbfbf",
+  "failedColor": "#bfbfbf",
+  "note": "arcs 1-2-3 are the signal levels; the innermost is a filled sector; arcs above the level are drawn at dimAlpha"
+ },
+ "battery": {
+  "body": {
+   "x": 340.67,
+   "y": 25.33,
+   "w": 26.33,
+   "h": 13.67,
+   "right": 367,
+   "bottom": 39,
+   "r": 4.3
+  },
+  "cap": {
+   "x": 367.67,
+   "y": 29.78,
+   "w": 1.99,
+   "h": 4.79,
+   "right": 369.66,
+   "bottom": 34.56,
+   "r": 0.95
+  },
+  "fillInset": 0.67,
+  "fillEdgeByLevel": {
+   "10": null,
+   "20": 346,
+   "50": 354,
+   "75": 360.33
+  },
+  "fillEdgeSlopePerPercent": 0.2532,
+  "fillEdgeIntercept": 341.34,
+  "capColor": {
+   "full": "#000000",
+   "partialLight": "#b2b2b2",
+   "partialDark": "#808080"
+  },
+  "colors": {
+   "fillLight": "#000000",
+   "fillDark": "#ffffff",
+   "trackLight": "#b2b2b2",
+   "trackDark": "#808080",
+   "charging": "#34c759",
+   "low": "#ff383c"
+  },
+  "trackAlphaLight": 0.3,
+  "trackAlphaDark": 0.5,
+  "lowThresholdPercent": 20,
+  "bolt": {
+   "x": 349.33,
+   "y": 27.33,
+   "w": 9,
+   "h": 9.67,
+   "color": "#b2b2b2",
+   "polygonRows": [
+    [
+     0,
+     4.340000000000032,
+     6.340000000000032
+    ],
+    [
+     0.6700000000000017,
+     3.670000000000016,
+     6
+    ],
+    [
+     1.3400000000000034,
+     3,
+     5.670000000000016
+    ],
+    [
+     2,
+     2.670000000000016,
+     5.340000000000032
+    ],
+    [
+     2.6700000000000017,
+     2,
+     5.340000000000032
+    ],
+    [
+     3.3400000000000034,
+     1.3400000000000318,
+     5
+    ],
+    [
+     4,
+     1,
+     9
+    ],
+    [
+     4.670000000000002,
+     0.34000000000003183,
+     8.670000000000016
+    ],
+    [
+     5.340000000000003,
+     0,
+     8
+    ],
+    [
+     6,
+     4,
+     7.670000000000016
+    ],
+    [
+     6.670000000000002,
+     3.670000000000016,
+     7
+    ],
+    [
+     7.340000000000003,
+     3.670000000000016,
+     6.340000000000032
+    ],
+    [
+     8,
+     3.340000000000032,
+     6
+    ],
+    [
+     8.670000000000002,
+     3,
+     5.340000000000032
+    ],
+    [
+     9.340000000000003,
+     2.670000000000016,
+     4.670000000000016
+    ]
+   ],
+   "note": "rows of [y, xMin, xMax] relative to the bolt box, in points"
+  },
+  "note": "a full battery is solid fgColor with no track; below 100 the fill is fgColor from the left and the track is fgColor at trackAlpha; charging fills green (#30d158-like, measured) with a grey bolt; at 20% or less the fill is the low colour"
+ },
+ "colors": {
+  "light": {
+   "fg": "#000000",
+   "background": "#ffffff"
+  },
+  "dark": {
+   "fg": "#ffffff",
+   "background": "#000000"
+  }
+ },
+ "island": {
+  "x": 138,
+  "y": 11,
+  "w": 126,
+  "h": 37,
+  "r": 18.5,
+  "measured": false,
+  "note": "published size; not visible in simctl screenshots"
+ },
+ "levels": [
+  100,
+  75,
+  50,
+  20,
+  10
+ ]
+}

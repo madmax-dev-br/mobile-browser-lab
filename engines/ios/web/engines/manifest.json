@@ -1,0 +1,16 @@
+{
+  "binary": {
+    "worker": "binary/worker.mjs",
+    "requires": [
+      "binary/runtime/engine/cpu.js",
+      "binary/runtime/system-image/manifest.json"
+    ],
+    "missing": []
+  },
+  "source-dev": {
+    "worker": null,
+    "missing": [
+      "source-dev engine is not bundled in unified Mobile Browser Lab"
+    ]
+  }
+}
