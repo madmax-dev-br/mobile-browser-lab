@@ -1,5 +1,6 @@
 /**
- * Mobile Browser Lab — Browser-Only Static Mode Engine Loader & Auto-Detector
+ * Mobile Browser Lab — Browser-Only Static Mode Engine Loader, Auto-Detector,
+ * Folder Drop/Pack Helper, and COOP/COEP Isolation Service Worker Controller.
  * Dynamically imports engines/android/web-adapter.mjs and engines/ios/web-adapter.mjs
  * relative to the deployed site base (works at root / AND subpaths like /mobile-browser-lab/).
  */
@@ -9,6 +10,7 @@ import { normalizeDemoList, resolveAppAssetUrl } from './ws-client.js';
 const FALLBACK_STATIC_DEMOS = [
   {
     id: 'android-dashboard',
+    demoId: 'android:android-dashboard',
     platform: 'android',
     name: 'XML Dashboard',
     fileName: 'xml-dashboard.apk',
@@ -18,6 +20,7 @@ const FALLBACK_STATIC_DEMOS = [
   },
   {
     id: 'android-navigation',
+    demoId: 'android:android-navigation',
     platform: 'android',
     name: 'Multi-Activity Counter',
     fileName: 'xml-navigation.apk',
@@ -27,6 +30,7 @@ const FALLBACK_STATIC_DEMOS = [
   },
   {
     id: 'ios-counter',
+    demoId: 'ios:ios-counter',
     platform: 'ios',
     name: 'SwiftUI Counter',
     fileName: '03-counter.ipa',
@@ -36,6 +40,7 @@ const FALLBACK_STATIC_DEMOS = [
   },
   {
     id: 'ios-realistic',
+    demoId: 'ios:ios-realistic',
     platform: 'ios',
     name: 'iOS Realistic App',
     fileName: '10-realistic.ipa',
@@ -50,8 +55,37 @@ const adapterCache = {
   ios: null,
 };
 
+const MACHO_MAGICS = new Set([
+  0xfeedfacf, // MH_MAGIC_64
+  0xcffaedfe, // MH_CIGAM_64
+  0xfeedface, // MH_MAGIC
+  0xcefaedfe, // MH_CIGAM
+  0xcafebabe, // FAT_MAGIC
+  0xbebafeca, // FAT_CIGAM
+  0xcafebabf, // FAT_MAGIC_64
+  0xbfbafeca, // FAT_CIGAM_64
+]);
+
+function inspectZipSliceForPlatform(bytes) {
+  if (!bytes || bytes.byteLength < 4) return null;
+  const text = new TextDecoder('latin1').decode(bytes);
+  if (
+    text.includes('AndroidManifest.xml') ||
+    text.includes('classes.dex') ||
+    text.includes('base/manifest/AndroidManifest.xml') ||
+    text.includes('BundleConfig.pb') ||
+    text.includes('base.apk')
+  ) {
+    return 'android';
+  }
+  if (text.includes('Payload/') || text.includes('.app/Info.plist') || text.includes('Info.plist')) {
+    return 'ios';
+  }
+  return null;
+}
+
 /**
- * Inspect filename and binary magic bytes / ZIP entry names to detect 'android' vs 'ios'.
+ * Inspect filename, Mach-O magic bytes, and ZIP header + EOCD tail to detect 'android' vs 'ios'.
  */
 export async function detectPlatform(fileOrBytes, fileName = '') {
   const lower = String(fileName || (fileOrBytes && fileOrBytes.name) || '').toLowerCase();
@@ -59,47 +93,47 @@ export async function detectPlatform(fileOrBytes, fileName = '') {
   if (/\.(apk|aab|apks|xapk|apkm)$/.test(lower)) return 'android';
   if (/\.ipa$|\.app\.zip$|\.app$/.test(lower)) return 'ios';
 
-  // Read header slice (first 256 KB) to inspect Mach-O magic or ZIP filenames
-  let bytes = null;
+  let headBytes = null;
+  let tailBytes = null;
   if (fileOrBytes instanceof Uint8Array) {
-    bytes = fileOrBytes;
+    headBytes = fileOrBytes.subarray(0, Math.min(fileOrBytes.byteLength, 131072));
+    if (fileOrBytes.byteLength > 131072) {
+      tailBytes = fileOrBytes.subarray(Math.max(0, fileOrBytes.byteLength - 65536));
+    }
   } else if (fileOrBytes instanceof ArrayBuffer) {
-    bytes = new Uint8Array(fileOrBytes);
+    const u8 = new Uint8Array(fileOrBytes);
+    headBytes = u8.subarray(0, Math.min(u8.byteLength, 131072));
+    if (u8.byteLength > 131072) {
+      tailBytes = u8.subarray(Math.max(0, u8.byteLength - 65536));
+    }
   } else if (fileOrBytes && typeof fileOrBytes.slice === 'function') {
-    const headBuf = await fileOrBytes.slice(0, 262144).arrayBuffer();
-    bytes = new Uint8Array(headBuf);
+    const total = Number(fileOrBytes.size || 0);
+    const headBuf = await fileOrBytes.slice(0, Math.min(total || 131072, 131072)).arrayBuffer();
+    headBytes = new Uint8Array(headBuf);
+    if (total > 131072) {
+      const tailBuf = await fileOrBytes.slice(Math.max(0, total - 65536), total).arrayBuffer();
+      tailBytes = new Uint8Array(tailBuf);
+    }
   }
 
-  if (bytes && bytes.byteLength >= 4) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (headBytes && headBytes.byteLength >= 4) {
+    const view = new DataView(headBytes.buffer, headBytes.byteOffset, headBytes.byteLength);
     const magic = view.getUint32(0, false);
 
-    // Mach-O 64-bit / Universal fat binary magics -> iOS
-    if (
-      magic === 0xfeedfacf ||
-      magic === 0xcffaedfe ||
-      magic === 0xfeedface ||
-      magic === 0xcefaedfe ||
-      magic === 0xcafebabe ||
-      magic === 0xbebafeca
-    ) {
-      return 'ios';
-    }
+    if (MACHO_MAGICS.has(magic)) return 'ios';
 
-    // ZIP signature: PK\x03\x04 — scan ASCII entry paths in header slice
-    if (magic === 0x504b0304) {
-      const text = new TextDecoder('latin1').decode(bytes.subarray(0, Math.min(bytes.byteLength, 131072)));
-      if (text.includes('AndroidManifest.xml') || text.includes('classes.dex')) {
-        return 'android';
-      }
-      if (text.includes('Payload/') || text.includes('.app/Info.plist') || text.includes('Info.plist')) {
-        return 'ios';
-      }
+    // ZIP signature: PK\x03\x04 or PK\x05\x06 — inspect EOCD Central Directory tail first, then header slice
+    if (magic === 0x504b0304 || magic === 0x504b0506) {
+      const fromTail = tailBytes ? inspectZipSliceForPlatform(tailBytes) : null;
+      if (fromTail) return fromTail;
+      const fromHead = inspectZipSliceForPlatform(headBytes);
+      if (fromHead) return fromHead;
     }
   }
 
-  // Fallback heuristic on filename keywords
-  if (lower.includes('ios') || lower.includes('iphone') || lower.includes('swift')) return 'ios';
+  if (lower.includes('ios') || lower.includes('iphone') || lower.includes('swift') || lower.includes('mach')) {
+    return 'ios';
+  }
   return 'android';
 }
 
@@ -119,7 +153,6 @@ export async function fetchStaticDemos() {
     // Fall through to adapter / HEAD-verified fallbacks
   }
 
-  // Probe each platform independently: adapter exports first, then HEAD-verified fallback demos
   const discovered = [];
   for (const platform of ['android', 'ios']) {
     let platDemos = [];
@@ -172,10 +205,7 @@ export async function loadWebAdapterModule(platform) {
 
   const relPath = `engines/${platform}/web-adapter.mjs`;
   const primaryUrl = resolveAppAssetUrl(relPath);
-  const paths = [
-    primaryUrl,
-    new URL(`../${relPath}`, import.meta.url).href,
-  ];
+  const paths = [primaryUrl, new URL(`../${relPath}`, import.meta.url).href];
 
   let lastErr = null;
   for (const url of paths) {
@@ -202,10 +232,14 @@ export async function mountBrowserEngine({
   width = 390,
   height = 844,
   scale = 2,
+  config = null,
   onFrame,
   onLog,
   onState,
   onStats,
+  onNetwork,
+  onDiagnostics,
+  onDownload,
 }) {
   const mod = await loadWebAdapterModule(platform);
   const mountFn =
@@ -223,27 +257,100 @@ export async function mountBrowserEngine({
     width,
     height,
     scale,
+    config,
     bindPointer: false,
     onFrame,
     onLog,
     onState,
     onStats,
+    onNetwork,
+    onDiagnostics,
+    onDownload,
   });
 }
 
 /**
- * Pack a webkitdirectory FileList (an unpacked macOS/iOS .app bundle folder)
- * into a minimal uncompressed ZIP Uint8Array so both native and browser runners accept it cleanly!
+ * Traverse a dropped DataTransferItem directory entry (such as a macOS/iOS `.app` bundle)
+ * recursively into `{ path, file }[]` entries, yielding periodically to keep the UI responsive.
  */
-export async function packFolderAsZip(fileList) {
-  const files = Array.from(fileList || []);
-  if (!files.length) throw new Error('No files selected');
+export async function collectDirectoryEntryFiles(dirEntry) {
+  const results = [];
+  let visited = 0;
+
+  const readAllEntries = (reader) =>
+    new Promise((resolve, reject) => {
+      const out = [];
+      const step = () => {
+        reader.readEntries((batch) => {
+          if (!batch || batch.length === 0) resolve(out);
+          else {
+            out.push(...batch);
+            step();
+          }
+        }, reject);
+      };
+      step();
+    });
+
+  const fileOfEntry = (entry) =>
+    new Promise((resolve, reject) => entry.file(resolve, reject));
+
+  const walk = async (entry, prefix) => {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (entry.isFile) {
+      const file = await fileOfEntry(entry);
+      results.push({ path: rel, file });
+      visited += 1;
+      if (visited % 150 === 0) await new Promise((r) => setTimeout(r, 0));
+    } else if (entry.isDirectory) {
+      const children = await readAllEntries(entry.createReader());
+      for (const child of children) {
+        await walk(child, rel);
+      }
+    }
+  };
+
+  await walk(dirEntry, '');
+  return results;
+}
+
+/**
+ * Extract either a dropped directory (`{ kind: 'directory', entry }`) or a file (`{ kind: 'file', file }`)
+ * from a Drop event's DataTransfer.
+ */
+export function inspectDropTransfer(dataTransfer) {
+  const items = Array.from(dataTransfer?.items || []);
+  for (const item of items) {
+    if (typeof item.webkitGetAsEntry === 'function') {
+      const entry = item.webkitGetAsEntry();
+      if (entry && entry.isDirectory) {
+        return { kind: 'directory', entry, name: entry.name };
+      }
+    }
+  }
+  const file = dataTransfer?.files?.[0] || null;
+  return file ? { kind: 'file', file, name: file.name } : null;
+}
+
+/**
+ * Pack a webkitdirectory FileList or `{ path, file }[]` list (an unpacked macOS/iOS `.app` folder)
+ * into a minimal uncompressed ZIP Uint8Array so both native and browser runners accept it cleanly.
+ * Yields periodically so large `.app` bundles never stall the browser tab.
+ */
+export async function packFolderAsZip(fileListOrEntries) {
+  const rawList = Array.from(fileListOrEntries || []);
+  if (!rawList.length) throw new Error('No files selected');
+
+  const items = rawList.map((item) =>
+    item && item.file && typeof item.path === 'string'
+      ? { path: item.path.replace(/^\/+/, ''), file: item.file }
+      : { path: (item.webkitRelativePath || item.name).replace(/^\/+/, ''), file: item }
+  );
 
   const encoder = new TextEncoder();
   const entries = [];
   let offset = 0;
 
-  // Standard CRC32 table
   const crcTable = new Uint32Array(256);
   for (let i = 0; i < 256; i++) {
     let c = i;
@@ -257,8 +364,8 @@ export async function packFolderAsZip(fileList) {
   };
 
   const parts = [];
-  for (const file of files) {
-    const relPath = (file.webkitRelativePath || file.name).replace(/^\/+/, '');
+  for (let idx = 0; idx < items.length; idx++) {
+    const { path: relPath, file } = items[idx];
     const nameBytes = encoder.encode(relPath);
     const data = new Uint8Array(await file.arrayBuffer());
     const crc = crc32(data);
@@ -278,6 +385,10 @@ export async function packFolderAsZip(fileList) {
     parts.push(local, data);
     entries.push({ nameBytes, crc, size: data.length, offset });
     offset += local.length + data.length;
+
+    if (idx > 0 && idx % 100 === 0) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
   }
 
   const cdStart = offset;
@@ -316,7 +427,83 @@ export async function packFolderAsZip(fileList) {
     pos += p.length;
   }
 
-  const rootName = (files[0].webkitRelativePath || 'App.app').split('/')[0] || 'App.app';
+  const rootName = (items[0].path || 'App.app').split('/')[0] || 'App.app';
   const zipName = rootName.endsWith('.app') ? `${rootName}.zip` : `${rootName}.app.zip`;
   return { bytes: out, fileName: zipName };
+}
+
+/**
+ * Opt-in COOP/COEP Cross-Origin Isolation Service Worker controller (web/coi-sw.js)
+ * for static hosts (GitHub Pages) so SharedArrayBuffer + parallel guest threads unlock on demand.
+ */
+const COI_RELOAD_GUARD = 'mbl-coi-reload';
+
+export async function getCoopIsolationState() {
+  const isolated = globalThis.crossOriginIsolated === true && typeof SharedArrayBuffer === 'function';
+  const canUseSw = Boolean(globalThis.isSecureContext && navigator.serviceWorker);
+  let swActive = false;
+  if (canUseSw) {
+    try {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      swActive = regs.some((r) =>
+        /coi-sw\.js(?:\?|$)/.test(r.active?.scriptURL || r.waiting?.scriptURL || r.installing?.scriptURL || '')
+      );
+    } catch {
+      swActive = false;
+    }
+  }
+  return { isolated, canUseSw, swActive };
+}
+
+export async function setCoopIsolation(enable) {
+  if (!globalThis.isSecureContext || !navigator.serviceWorker) {
+    return { ok: false, reason: 'COOP/COEP Service Worker requires HTTPS or localhost.' };
+  }
+  if (enable) {
+    if (globalThis.crossOriginIsolated === true) {
+      try { sessionStorage.removeItem(COI_RELOAD_GUARD); } catch {}
+      return { ok: true, status: 'already-isolated' };
+    }
+    try {
+      if (sessionStorage.getItem(COI_RELOAD_GUARD) === '1') {
+        sessionStorage.removeItem(COI_RELOAD_GUARD);
+        return { ok: false, reason: 'Reload did not activate cross-origin isolation.' };
+      }
+    } catch {}
+    const swUrl = resolveAppAssetUrl('coi-sw.js');
+    const reg = await navigator.serviceWorker.register(swUrl, { scope: './' });
+    const worker = reg.installing || reg.waiting;
+    if (worker) {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 4000);
+        const check = () => {
+          if (worker.state === 'activated' || worker.state === 'redundant') {
+            clearTimeout(timer);
+            resolve();
+          }
+        };
+        worker.addEventListener('statechange', check);
+        check();
+      });
+    }
+    try { sessionStorage.setItem(COI_RELOAD_GUARD, '1'); } catch {}
+    window.location.reload();
+    return { ok: true, status: 'reloading' };
+  }
+
+  // Disable: unregister coi-sw.js if present
+  try { sessionStorage.removeItem(COI_RELOAD_GUARD); } catch {}
+  const regs = await navigator.serviceWorker.getRegistrations();
+  let removed = false;
+  for (const reg of regs) {
+    const script = reg.active?.scriptURL || reg.waiting?.scriptURL || reg.installing?.scriptURL || '';
+    if (/coi-sw\.js(?:\?|$)/.test(script)) {
+      if (await reg.unregister()) removed = true;
+    }
+  }
+  if (removed) {
+    window.location.reload();
+    return { ok: true, status: 'reloading' };
+  }
+  return { ok: true, status: 'noop' };
 }

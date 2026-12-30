@@ -31,11 +31,19 @@ function buildFrameHeader(opcode, payloadLen) {
 }
 
 export class WebSocketConnection extends EventEmitter {
-  constructor(socket, { maxPayloadBytes = 32 * 1024 * 1024, maxBackpressureBytes = 4 * 1024 * 1024 } = {}) {
+  constructor(
+    socket,
+    {
+      maxPayloadBytes = 32 * 1024 * 1024,
+      maxBackpressureBytes = 4 * 1024 * 1024,
+      maxTextBackpressureBytes = 16 * 1024 * 1024,
+    } = {}
+  ) {
     super();
     this.socket = socket;
     this.maxPayloadBytes = maxPayloadBytes;
     this.maxBackpressureBytes = maxBackpressureBytes;
+    this.maxTextBackpressureBytes = maxTextBackpressureBytes;
     this.closed = false;
     this.droppedFrames = 0;
     this.bytesSent = 0;
@@ -79,13 +87,18 @@ export class WebSocketConnection extends EventEmitter {
     clearInterval(this._pingTimer);
     this._buf = Buffer.alloc(0);
     this._fragChunks = [];
+    this._fragOpcode = null;
+    this._fragBytes = 0;
     this.emit('close', code, reason);
   }
 
-  _writeFrame(opcode, payloadBuf, { droppable = false } = {}) {
+  _writeFrame(opcode, payloadBuf, { droppable = false, softLimit = null } = {}) {
     if (this.closed || this.socket.destroyed || !this.socket.writable) return false;
     if (droppable && this.socket.writableLength > this.maxBackpressureBytes) {
       this.droppedFrames++;
+      return false;
+    }
+    if (softLimit !== null && this.socket.writableLength > softLimit) {
       return false;
     }
 
@@ -105,13 +118,16 @@ export class WebSocketConnection extends EventEmitter {
     }
   }
 
-  sendText(text) {
+  sendText(text, { droppable = false } = {}) {
     const payload = Buffer.from(String(text), 'utf8');
-    return this._writeFrame(OP_TEXT, payload, { droppable: false });
+    return this._writeFrame(OP_TEXT, payload, {
+      droppable: false,
+      softLimit: droppable ? this.maxBackpressureBytes : this.maxTextBackpressureBytes,
+    });
   }
 
-  sendJson(obj) {
-    return this.sendText(JSON.stringify(obj));
+  sendJson(obj, { droppable = false } = {}) {
+    return this.sendText(JSON.stringify(obj), { droppable });
   }
 
   sendBinary(data, { droppable = false } = {}) {
@@ -212,22 +228,18 @@ export class WebSocketConnection extends EventEmitter {
         return;
       }
 
-      // Data frames (supports fragmentation via OP_CONT)
+      // Data frames (supports RFC 6455 fragmentation via OP_CONT)
       if (opcode === OP_TEXT || opcode === OP_BINARY) {
-        if (fin && this._fragOpcode === null) {
+        if (this._fragOpcode !== null) {
+          this.close(1002, 'Unexpected new data frame during fragmented message');
+          return;
+        }
+        if (fin) {
           this._deliverMessage(opcode, payload);
         } else {
           this._fragOpcode = opcode;
           this._fragChunks = [payload];
           this._fragBytes = payload.length;
-          if (fin) {
-            const full = Buffer.concat(this._fragChunks);
-            const op = this._fragOpcode;
-            this._fragOpcode = null;
-            this._fragChunks = [];
-            this._fragBytes = 0;
-            this._deliverMessage(op, full);
-          }
         }
       } else if (opcode === OP_CONT) {
         if (this._fragOpcode === null) {
@@ -266,19 +278,17 @@ export class WebSocketConnection extends EventEmitter {
 
 /**
  * Attaches a zero-dependency RFC 6455 WebSocket upgrade handler to a Node http.Server.
+ * Supports optional `fallback(req, socket, head, url)` for co-hosted upgrade handlers
+ * (e.g. embedded APK/iOS Lab Relay /mux, /tcp, /webview, /adb, /simctl).
  */
-export function attachWebSocketServer(httpServer, { match, onConnection, maxPayloadBytes, maxBackpressureBytes }) {
+export function attachWebSocketServer(
+  httpServer,
+  { match, onConnection, fallback = null, maxPayloadBytes, maxBackpressureBytes }
+) {
   httpServer.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {
       socket.destroy();
     });
-    const upgradeHeader = String(req.headers.upgrade || '').toLowerCase();
-    const wsKey = req.headers['sec-websocket-key'];
-    if (upgradeHeader !== 'websocket' || !wsKey) {
-      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-      socket.destroy();
-      return;
-    }
 
     const host = req.headers.host || '127.0.0.1';
     let url;
@@ -290,9 +300,20 @@ export function attachWebSocketServer(httpServer, { match, onConnection, maxPayl
       return;
     }
 
-    const params = match(url, req);
+    const params = match ? match(url, req) : null;
     if (!params) {
+      if (typeof fallback === 'function' && fallback(req, socket, head, url)) {
+        return;
+      }
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const upgradeHeader = String(req.headers.upgrade || '').toLowerCase();
+    const wsKey = req.headers['sec-websocket-key'];
+    if (upgradeHeader !== 'websocket' || !wsKey) {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }

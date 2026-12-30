@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+
+import { fastFrameSignature } from '../runtime/png.mjs';
+import { classifyZipEntries, isMachOBuffer, sniffPlatformFallback } from '../runtime/env.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -133,13 +137,34 @@ function connectWsAndVerifyFrames(wsUrl, inputEvent) {
   });
 }
 
-test('Native HTTP server + REST API + /run.sh origin injection + binary MBLF WS streaming (Android & iOS)', async () => {
-  const srv = await startCliServer();
+test('Exact full-buffer CRC32 frame signature detects single-pixel UI changes & platform sniffing handles AAB/Mach-O/XAPK', () => {
+  const bufA = Buffer.alloc(390 * 844 * 4, 0x20);
+  const bufB = Buffer.from(bufA);
+  // Flip a single byte at an odd offset between old 642-byte sampling strides
+  bufB[317] ^= 0x01;
+  assert.notEqual(
+    fastFrameSignature(bufA, 'rgba'),
+    fastFrameSignature(bufB, 'rgba'),
+    'fastFrameSignature must detect 1-byte pixel changes anywhere in the framebuffer'
+  );
+
+  assert.equal(isMachOBuffer(Buffer.from([0xca, 0xfe, 0xba, 0xbf])), true, 'FAT64 Mach-O magic');
+  assert.equal(isMachOBuffer(Buffer.from([0xcf, 0xfa, 0xed, 0xfe])), true, 'Mach-O 64 LE magic');
+  assert.equal(classifyZipEntries(['BundleConfig.pb', 'base/manifest/AndroidManifest.xml']), 'android');
+  assert.equal(classifyZipEntries(['manifest.json', 'com.example.app.apk', 'config.arm64_v8a.apk']), 'android');
+  assert.equal(classifyZipEntries(['Payload/Demo.app/Info.plist', 'Payload/Demo.app/Demo']), 'ios');
+  assert.equal(classifyZipEntries(['AndroidManifest.xml', 'assets/Info.plist']), 'android');
+  assert.equal(sniffPlatformFallback(null, 'release.aab'), 'android');
+  assert.equal(sniffPlatformFallback(null, 'bundle.xapk'), 'android');
+});
+
+test('Native HTTP server + REST/Control API + PNA CORS + Embedded Relay + binary MBLF WS streaming (Android & iOS)', async () => {
+  const srv = await startCliServer(['--ephemeral']);
   const baseUrl = srv.baseUrl;
   const wsBase = baseUrl.replace(/^http/, 'ws');
 
   try {
-    // 1. GET /api/health
+    // 1. GET /api/health (including relay metadata)
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
     assert.equal(healthRes.headers.get('cross-origin-resource-policy'), 'cross-origin');
@@ -148,9 +173,64 @@ test('Native HTTP server + REST API + /run.sh origin injection + binary MBLF WS 
     assert.equal(health.mode, 'native');
     assert.equal(health.engines.android.available, true);
     assert.equal(health.engines.ios.available, true);
+    assert.equal(health.relay.enabled, true);
+    assert.ok(health.relay.features.includes('mux') && health.relay.features.includes('adb') && health.relay.features.includes('simctl'));
     assert.ok(health.cpus >= 1 && health.memoryMB > 0);
 
-    // 2. GET /api/demos + /demos/manifest.json
+    // 1b. Chrome Private Network Access (PNA) preflight & PATCH CORS check
+    const pnaRes = await fetch(`${baseUrl}/api/health`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://madmax-dev-br.github.io',
+        'Access-Control-Request-Method': 'PATCH',
+        'Access-Control-Request-Private-Network': 'true',
+      },
+    });
+    assert.equal(pnaRes.status, 204);
+    assert.equal(pnaRes.headers.get('access-control-allow-private-network'), 'true');
+    assert.ok((pnaRes.headers.get('access-control-allow-methods') || '').includes('PATCH'));
+
+    // 1c. Embedded APK/iOS Lab Relay (/hello, forbidden origin rejection, /tools/apk-lab-relay.cjs, local proxy)
+    const helloOk = await fetch(`${baseUrl}/hello`, {
+      headers: { Origin: 'https://madmax-dev-br.github.io' },
+    });
+    assert.equal(helloOk.status, 200);
+    const helloJson = await helloOk.json();
+    assert.equal(helloJson.relay, 'apk-lab-relay');
+    assert.ok(helloJson.features.includes('mux') && helloJson.features.includes('tcp'));
+
+    const helloDenied = await fetch(`${baseUrl}/hello`, {
+      headers: { Origin: 'https://evil-untrusted.example' },
+    });
+    assert.equal(helloDenied.status, 403);
+
+    const relayScriptRes = await fetch(`${baseUrl}/tools/apk-lab-relay.cjs`);
+    assert.equal(relayScriptRes.status, 200);
+    const relayScript = await relayScriptRes.text();
+    assert.ok(relayScript.startsWith('#!/usr/bin/env node\n'), 'Relay script must have node shebang');
+    assert.ok(relayScript.length > 50000);
+
+    // Proxy round-trip through co-hosted relay /?url=...
+    const targetSrv = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': 'sid=abc123; Path=/' });
+      res.end(JSON.stringify({ proxied: true }));
+    });
+    await new Promise((r) => targetSrv.listen(0, '127.0.0.1', r));
+    try {
+      const targetPort = targetSrv.address().port;
+      const proxiedRes = await fetch(
+        `${baseUrl}/?url=${encodeURIComponent(`http://127.0.0.1:${targetPort}/test`)}`,
+        { headers: { Origin: 'https://madmax-dev-br.github.io' } }
+      );
+      assert.equal(proxiedRes.status, 200);
+      assert.equal(proxiedRes.headers.get('access-control-allow-origin'), 'https://madmax-dev-br.github.io');
+      assert.ok((proxiedRes.headers.get('x-apkweb-set-cookie') || '').includes('sid=abc123'));
+      assert.deepEqual(await proxiedRes.json(), { proxied: true });
+    } finally {
+      await new Promise((r) => targetSrv.close(r));
+    }
+
+    // 2. GET /api/demos + /demos/manifest.json + static Range (206) + optional /build-info.json (204)
     const demosRes = await fetch(`${baseUrl}/api/demos`);
     assert.equal(demosRes.status, 200);
     const { demos } = await demosRes.json();
@@ -159,6 +239,13 @@ test('Native HTTP server + REST API + /run.sh origin injection + binary MBLF WS 
     const iosDemo = demos.find((d) => d.platform === 'ios');
     assert.ok(androidDemo, 'Missing Android demo in /api/demos');
     assert.ok(iosDemo, 'Missing iOS demo in /api/demos');
+
+    const rangeRes = await fetch(`${baseUrl}${androidDemo.url}`, { headers: { Range: 'bytes=0-15' } });
+    assert.equal(rangeRes.status, 206);
+    assert.equal((await rangeRes.arrayBuffer()).byteLength, 16);
+
+    const buildInfoRes = await fetch(`${baseUrl}/build-info.json`);
+    assert.ok(buildInfoRes.status === 204 || buildInfoRes.status === 200);
 
     // 3. GET /run.sh dynamic origin rewriting
     const runShRes = await fetch(`${baseUrl}/run.sh`);
@@ -177,11 +264,22 @@ test('Native HTTP server + REST API + /run.sh origin injection + binary MBLF WS 
     assert.equal(indexRes.headers.get('cross-origin-opener-policy'), 'same-origin');
     assert.equal(indexRes.headers.get('cross-origin-embedder-policy'), 'require-corp');
 
-    // 5. Android session via JSON demoId + PNG endpoint + WS MBLF binary frame + input
+    // 4b. Corrupt APK upload must return HTTP 422 (NOT 404!) and must NOT leak workers or hang shutdown
+    const corruptRes = await fetch(`${baseUrl}/api/sessions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Filename': 'corrupt.apk',
+      },
+      body: Buffer.from('PK\x03\x04corrupt-not-a-valid-apk-AndroidManifest.xml'),
+    });
+    assert.equal(corruptRes.status, 422, `Corrupt APK should return 422, got ${corruptRes.status}`);
+
+    // 5. Android session via JSON demoId + PNG + ?sinceSeq= 304 + config/layout/diagnostics/network + WS MBLF
     const andCreate = await fetch(`${baseUrl}/api/sessions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ demoId: androidDemo.demoId, width: 390, height: 844 }),
+      body: JSON.stringify({ demoId: androidDemo.demoId, width: 390, height: 844, config: { darkTheme: false } }),
     });
     assert.equal(andCreate.status, 201);
     const andSess = await andCreate.json();
@@ -192,9 +290,31 @@ test('Native HTTP server + REST API + /run.sh origin injection + binary MBLF WS 
     const andPngRes = await fetch(`${baseUrl}/api/sessions/${andSess.sessionId}/frame?format=png`);
     assert.equal(andPngRes.status, 200);
     assert.equal(andPngRes.headers.get('content-type'), 'image/png');
+    const andSeq = Number(andPngRes.headers.get('x-frame-seq'));
+    assert.ok(andSeq >= 1);
     const andPng = Buffer.from(await andPngRes.arrayBuffer());
     assert.deepEqual([...andPng.subarray(0, 8)], PNG_SIG);
     assert.ok(andPng.byteLength > 2000);
+
+    // ?sinceSeq= returns 304 Not Modified when framebuffer hasn't changed
+    const notModRes = await fetch(`${baseUrl}/api/sessions/${andSess.sessionId}/frame?sinceSeq=${andSeq}`);
+    assert.equal(notModRes.status, 304);
+
+    // REST inspection & config endpoints
+    const cfgRes = await fetch(`${baseUrl}/api/sessions/${andSess.sessionId}/config`);
+    assert.equal(cfgRes.status, 200);
+    const patchCfgRes = await fetch(`${baseUrl}/api/sessions/${andSess.sessionId}/config`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ darkTheme: true }),
+    });
+    assert.equal(patchCfgRes.status, 200);
+    const diagRes = await fetch(`${baseUrl}/api/sessions/${andSess.sessionId}/diagnostics`);
+    assert.equal(diagRes.status, 200);
+    assert.equal((await diagRes.json()).ok, true);
+    const netRes = await fetch(`${baseUrl}/api/sessions/${andSess.sessionId}/network`);
+    assert.equal(netRes.status, 200);
+    assert.ok(Array.isArray((await netRes.json()).requests));
 
     const andWs = await connectWsAndVerifyFrames(`${wsBase}${andSess.wsUrl}`, {
       type: 'scroll',
@@ -206,8 +326,11 @@ test('Native HTTP server + REST API + /run.sh origin injection + binary MBLF WS 
     assert.ok(andWs.binaryFrames.length >= 2, 'Expected >=2 MBLF binary frames from Android WS');
     assert.equal(andWs.binaryFrames[0].width, 390);
     assert.equal(andWs.binaryFrames[0].height, 844);
+    assert.ok(
+      andWs.jsonMessages.some((m) => m.type === 'log' && m.tag === 'AndroidEngine'),
+      'Expected Android logcat tag to be preserved over WS'
+    );
 
-    // HTTP input endpoint check
     const andInputRes = await fetch(`${baseUrl}/api/sessions/${andSess.sessionId}/input`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -215,7 +338,7 @@ test('Native HTTP server + REST API + /run.sh origin injection + binary MBLF WS 
     });
     assert.equal(andInputRes.status, 200);
 
-    // 6. iOS session via JSON demoId + PNG endpoint + WS MBLF binary frame + input
+    // 6. iOS session via JSON demoId + layout-bounds + idle non-inflation + WS control RPCs
     const iosCreate = await fetch(`${baseUrl}/api/sessions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -227,11 +350,58 @@ test('Native HTTP server + REST API + /run.sh origin injection + binary MBLF WS 
     assert.equal(iosSess.platform, 'ios');
     assert.ok(iosSess.sessionId && iosSess.wsUrl);
 
+    const iosBoundsRes = await fetch(`${baseUrl}/api/sessions/${iosSess.sessionId}/layout-bounds`);
+    assert.equal(iosBoundsRes.status, 200);
+    const iosBounds = await iosBoundsRes.json();
+    assert.equal(iosBounds.ok, true);
+    assert.ok(Array.isArray(iosBounds.elements) && iosBounds.elements.length >= 1);
+
     const iosPngRes = await fetch(`${baseUrl}/api/sessions/${iosSess.sessionId}/frame?format=png`);
     assert.equal(iosPngRes.status, 200);
     const iosPng = Buffer.from(await iosPngRes.arrayBuffer());
     assert.deepEqual([...iosPng.subarray(0, 8)], PNG_SIG);
     assert.ok(iosPng.byteLength > 2000);
+
+    // Verify idle WS does NOT inflate frameCount or report fake 120 FPS, and supports WS control RPCs
+    await new Promise((resolve, reject) => {
+      const ws = new WebSocket(`${wsBase}${iosSess.wsUrl}`);
+      ws.binaryType = 'arraybuffer';
+      const replies = [];
+      let gotInitialStats = false;
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error(`Idle/control WS check timed out. replies=${JSON.stringify(replies.map((r) => r.type))}`));
+      }, 10000);
+
+      ws.addEventListener('open', () => {
+        ws.send(JSON.stringify({ type: 'ping', ts: 12345 }));
+        ws.send(JSON.stringify({ type: 'getLayoutBounds', requestId: 'lb1' }));
+        ws.send(JSON.stringify({ type: 'getDiagnostics', requestId: 'dg1' }));
+      });
+      ws.addEventListener('message', (ev) => {
+        if (typeof ev.data !== 'string') return;
+        const msg = JSON.parse(ev.data);
+        replies.push(msg);
+        if (msg.type === 'stats') gotInitialStats = true;
+        const hasPong = replies.some((m) => m.type === 'pong' && m.ts === 12345);
+        const hasLb = replies.some((m) => m.type === 'layoutBounds' && m.requestId === 'lb1' && Array.isArray(m.elements));
+        const hasDiag = replies.some((m) => m.type === 'diagnostics' && m.requestId === 'dg1');
+        if (hasPong && hasLb && hasDiag && gotInitialStats) {
+          setTimeout(() => {
+            clearTimeout(timer);
+            const lastStats = [...replies].reverse().find((m) => m.type === 'stats');
+            assert.ok(lastStats.fps <= 5, `Idle iOS FPS must not spike to 120; got ${lastStats.fps}`);
+            assert.ok(lastStats.frameCount <= 4, `Idle frameCount must not inflate; got ${lastStats.frameCount}`);
+            ws.close();
+            resolve();
+          }, 1250);
+        }
+      });
+      ws.addEventListener('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
 
     const iosWs = await connectWsAndVerifyFrames(`${wsBase}${iosSess.wsUrl}`, {
       type: 'tap',
@@ -332,7 +502,7 @@ test('Headless CLI --app ... --headless --screenshot ... --json works for BOTH A
     for (const c of cases) {
       const res = spawnSync(
         process.execPath,
-        [CLI_PATH, '--app', c.app, '--headless', '--screenshot', c.out, '--json'],
+        [CLI_PATH, '--ephemeral', '--app', c.app, '--headless', '--screenshot', c.out, '--json'],
         { cwd: PROJECT_ROOT, encoding: 'utf8', timeout: 60000 }
       );
       assert.equal(res.status, 0, `CLI headless failed for ${c.platform}: stderr=${res.stderr}`);
@@ -350,6 +520,31 @@ test('Headless CLI --app ... --headless --screenshot ... --json works for BOTH A
           `avgFrameMs=${parsed.results[0].avgFrameMs}ms, screenshot=${png.byteLength}B`
       );
     }
+
+    // Large piped JSON (>64 KiB with --layout-bounds --diagnostics --json) must flush without truncation
+    const largeRes = spawnSync(
+      process.execPath,
+      [
+        CLI_PATH,
+        '--ephemeral',
+        '--demo',
+        'android-dashboard',
+        '--headless',
+        '--dark',
+        '--orientation',
+        'landscape',
+        '--layout-bounds',
+        '--diagnostics',
+        '--json',
+      ],
+      { cwd: PROJECT_ROOT, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 60000 }
+    );
+    assert.equal(largeRes.status, 0, `Large JSON headless failed: ${largeRes.stderr}`);
+    assert.ok(largeRes.stdout.length > 65536, `Expected >64 KiB piped JSON output, got ${largeRes.stdout.length}`);
+    const largeParsed = JSON.parse(largeRes.stdout);
+    assert.equal(largeParsed.ok, true);
+    assert.ok(Array.isArray(largeParsed.results[0].layoutBounds?.elements));
+    assert.ok(largeParsed.results[0].diagnostics);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

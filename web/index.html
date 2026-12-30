@@ -3,8 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <meta name="description" content="Mobile Browser Lab — Unified Android APK & iOS IPA/APP execution studio. Run natively via zero-install curl or directly in the browser.">
+  <script>try{var t=localStorage.getItem('mbl-theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t;}catch(e){}</script>
   <title>Mobile Browser Lab — Android &amp; iOS Studio</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b0f17'/%3E%3Crect x='6' y='5' width='10' height='22' rx='3' fill='none' stroke='%233ddc84' stroke-width='2.2'/%3E%3Crect x='16' y='5' width='10' height='22' rx='3' fill='none' stroke='%2338bdf8' stroke-width='2.2'/%3E%3Ccircle cx='11' cy='23' r='1' fill='%233ddc84'/%3E%3Cline x1='19' y1='23' x2='23' y2='23' stroke='%2338bdf8' stroke-width='1.8' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="./styles.css">
@@ -22,8 +23,8 @@
           <svg viewBox="0 0 384 512" width="22" height="26"><path fill="currentColor" d="M318.7 268.7c-.2-36.7 16.4-64.4 50-84.8-18.8-26.9-47.2-41.7-84.7-44.6-35.5-2.8-74.3 20.7-88.5 20.7-15 0-49.4-19.7-76.4-19.7C63.3 141.2 4 184.8 4 273.5q0 39.3 14.4 81.2c12.8 36.7 59 126.7 107.2 125.2 25.2-.6 43-17.9 75.8-17.9 31.8 0 48.3 17.9 76.4 17.9 48.6-.7 90.4-82.5 102.6-119.3-65.2-30.7-61.7-90-61.7-91.9zm-56.6-164.2c27.3-32.4 24.8-61.9 24-72.5-24.1 1.4-52 16.4-67.9 34.9-17.5 19.8-27.8 44.3-25.6 71.9 26.1 2 49.9-11.4 69.5-34.3z"/></svg>
         </span>
       </div>
-      <h2>Drop Android APK or iOS IPA / APP</h2>
-      <p>Auto-detects <code>.apk</code>, <code>.ipa</code>, <code>.app.zip</code>, <code>.zip</code>, or Mach-O binaries and boots immediately.</p>
+      <h2>Drop Android APK/AAB or iOS IPA / .app Folder</h2>
+      <p>Auto-detects <code>.apk</code>, <code>.aab</code>, <code>.xapk</code>, <code>.ipa</code>, <code>.app</code> folders, or Mach-O binaries and boots immediately.</p>
     </div>
   </div>
 
@@ -79,6 +80,10 @@
         <span>Run Locally via curl</span>
       </button>
 
+      <button type="button" id="theme-toggle-btn" class="icon-btn" title="Toggle Dark / Light theme" aria-label="Toggle theme">
+        <span aria-hidden="true">◐</span>
+      </button>
+
       <button type="button" id="toggle-inspector-btn" class="icon-btn" data-testid="toggle-inspector" aria-pressed="true" title="Toggle Inspector &amp; Telemetry Drawer">
         <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><line x1="12" y1="3.5" x2="12" y2="16.5" stroke="currentColor" stroke-width="1.6"/></svg>
       </button>
@@ -88,8 +93,8 @@
   <!-- Main Studio Workspace -->
   <main class="studio-layout" id="studio-layout">
 
-    <!-- Left Rail: Dropzone, Demo Shelf, Quick Curl -->
-    <aside class="rail-left" aria-label="App launcher and demos">
+    <!-- Left Rail: Dropzone, Demo Shelf, Device Controls, Sessions, Quick Curl -->
+    <aside class="rail-left" aria-label="App launcher, demos, and device controls">
       <section class="panel-card dropzone-card">
         <div class="panel-head">
           <h2>Launch App</h2>
@@ -102,11 +107,11 @@
             <span class="dz-plus">+</span>
             <span class="dz-badge ios">IPA</span>
           </div>
-          <strong class="dz-title">Drop .apk, .ipa, or .app.zip</strong>
+          <strong class="dz-title">Drop .apk, .aab, .ipa, or .app</strong>
           <span class="dz-sub">or <span class="dz-link">browse files</span></span>
-          <span class="dz-formats">.apk · .ipa · .app.zip · .zip</span>
+          <span class="dz-formats">.apk · .aab · .xapk · .ipa · .app · Mach-O</span>
         </label>
-        <input id="unified-file-input" type="file" accept=".apk,.ipa,.zip,.aab,.apks,.xapk,.app" class="sr-only" data-testid="file-input">
+        <input id="unified-file-input" type="file" accept=".apk,.aab,.apks,.xapk,.apkm,.ipa,.zip,.app" class="sr-only" data-testid="file-input">
         <input id="app-folder-input" type="file" webkitdirectory class="sr-only">
 
         <div class="dropzone-actions">
@@ -130,6 +135,101 @@
         </div>
       </section>
 
+      <!-- Unified Device & Execution Controls -->
+      <section class="panel-card controls-card" id="device-controls-card">
+        <details id="device-controls-details">
+          <summary class="panel-head controls-summary">
+            <h2>Device Controls</h2>
+            <span id="controls-summary-chip" class="chip-subtle">390×844 · Portrait</span>
+          </summary>
+          <div class="controls-body">
+            <div class="ctrl-row">
+              <label for="ctrl-screen">Screen</label>
+              <select id="ctrl-screen" class="select-xs"></select>
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-orientation">Orientation</label>
+              <select id="ctrl-orientation" class="select-xs">
+                <option value="portrait">Portrait</option>
+                <option value="landscape">Landscape</option>
+              </select>
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-dark">Dark appearance</label>
+              <input id="ctrl-dark" type="checkbox" role="switch" class="ctrl-switch">
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-font">Text scale <output id="ctrl-font-out">1.00×</output></label>
+              <input id="ctrl-font" type="range" min="0.85" max="1.6" step="0.05" value="1">
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-locale">Locale</label>
+              <select id="ctrl-locale" class="select-xs">
+                <option value="en-US">English (US)</option>
+                <option value="pt-BR">Português (BR)</option>
+                <option value="es-ES">Español (ES)</option>
+                <option value="fr-FR">Français (FR)</option>
+                <option value="de-DE">Deutsch (DE)</option>
+                <option value="ja-JP">日本語 (JP)</option>
+                <option value="zh-CN">简体中文 (CN)</option>
+                <option value="it-IT">Italiano (IT)</option>
+                <option value="ar-SA">العربية (SA)</option>
+              </select>
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-connectivity">Network</label>
+              <select id="ctrl-connectivity" class="select-xs">
+                <option value="online">Wi‑Fi (online)</option>
+                <option value="metered">Cellular (metered)</option>
+                <option value="offline">Offline</option>
+              </select>
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-battery">Battery <output id="ctrl-battery-out">90%</output></label>
+              <input id="ctrl-battery" type="range" min="5" max="100" step="5" value="90">
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-charging">Charging</label>
+              <input id="ctrl-charging" type="checkbox" role="switch" class="ctrl-switch" checked>
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-tolerate">Tolerant APIs</label>
+              <select id="ctrl-tolerate" class="select-xs">
+                <option value="off">Strict (off)</option>
+                <option value="primitives">Primitives / report</option>
+                <option value="all">All stubs</option>
+              </select>
+            </div>
+            <div class="ctrl-row" id="ctrl-arm64-row">
+              <label for="ctrl-arm64">ARM64 native (APK)</label>
+              <input id="ctrl-arm64" type="checkbox" role="switch" class="ctrl-switch">
+            </div>
+            <div class="ctrl-row ctrl-stack" id="ctrl-args-row">
+              <label for="ctrl-launch-args">Launch args (iOS)</label>
+              <input id="ctrl-launch-args" type="text" class="input-xs" spellcheck="false" autocomplete="off" placeholder="--favorites 2,5">
+            </div>
+            <div class="ctrl-divider"></div>
+            <div class="ctrl-row">
+              <label for="ctrl-layout-bounds">Show layout bounds</label>
+              <input id="ctrl-layout-bounds" type="checkbox" role="switch" class="ctrl-switch">
+            </div>
+            <div class="ctrl-row">
+              <label for="ctrl-safe-area">Show safe area</label>
+              <input id="ctrl-safe-area" type="checkbox" role="switch" class="ctrl-switch">
+            </div>
+            <div class="ctrl-row" id="ctrl-coi-row">
+              <label for="ctrl-coi" title="Registers coi-sw.js on static hosts to unlock SharedArrayBuffer &amp; parallel guest threads">COOP/COEP isolation</label>
+              <input id="ctrl-coi" type="checkbox" role="switch" class="ctrl-switch">
+            </div>
+            <p id="ctrl-coi-note" class="ctrl-note" hidden></p>
+            <div id="ctrl-relaunch-bar" class="ctrl-relaunch-bar" hidden>
+              <span>Relaunch to apply boot settings</span>
+              <button type="button" id="ctrl-relaunch-btn" class="btn-subtle btn-sm">Relaunch</button>
+            </div>
+          </div>
+        </details>
+      </section>
+
       <!-- Active Sessions Mini List -->
       <section class="panel-card sessions-card" id="sessions-card" hidden>
         <div class="panel-head">
@@ -146,7 +246,7 @@
             <svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3.5 5.5l4.5 4.5-4.5 4.5M10 14.5h6.5"/></svg>
             Zero-Install Native Engine
           </span>
-          <button type="button" id="curl-mini-more" class="link-btn">Docker &amp; flags</button>
+          <button type="button" id="curl-mini-more" class="link-btn">Docker &amp; Relay</button>
         </div>
         <div class="curl-mini-cmd">
           <code id="curl-mini-code">curl -fsSL …/run.sh | sh</code>
@@ -168,6 +268,20 @@
         <button type="button" id="banner-unlock-btn" class="btn-unlock">Unlock Native Speed</button>
       </div>
 
+      <!-- Floating Stage Viewport Tools (Zoom + Fullscreen) -->
+      <div class="stage-floating-tools" aria-label="Viewport zoom and fullscreen">
+        <div class="zoom-group" role="group" aria-label="Device zoom">
+          <button type="button" id="zoom-out-btn" class="zoom-btn" title="Zoom out" aria-label="Zoom out">−</button>
+          <button type="button" id="zoom-val-btn" class="zoom-btn zoom-val" title="Reset zoom to Fit" aria-pressed="true">Fit</button>
+          <button type="button" id="zoom-in-btn" class="zoom-btn" title="Zoom in" aria-label="Zoom in">+</button>
+        </div>
+        <button type="button" id="stage-fullscreen-btn" class="zoom-btn fs-btn" title="Full screen stage (Esc exits)" aria-pressed="false">
+          <svg viewBox="0 0 20 20" width="13" height="13" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="M3.5 7.5V3.5h4M16.5 7.5V3.5h-4M3.5 12.5v4h4M16.5 12.5v4h-4"/></svg>
+        </button>
+      </div>
+
+      <button type="button" id="stage-fullscreen-close" class="fullscreen-close-btn" hidden title="Exit full screen (Esc)" aria-label="Exit full screen">✕</button>
+
       <!-- Device Slots Container -->
       <div class="stage-slots" id="stage-slots" data-testid="stage-slots">
         <div class="device-slot" id="slot-android" data-platform="android" data-testid="slot-android"></div>
@@ -175,7 +289,7 @@
       </div>
     </section>
 
-    <!-- Right Rail: Inspector, Telemetry HUD & Live Console -->
+    <!-- Right Rail: Telemetry HUD, Quick Actions & Tabbed Inspector -->
     <aside class="rail-right" id="inspector-drawer" aria-label="Inspector and telemetry">
       <!-- Telemetry HUD -->
       <section class="panel-card telemetry-card">
@@ -221,7 +335,7 @@
         </div>
       </section>
 
-      <!-- Device Quick Actions & Keyboard Bridge -->
+      <!-- Device Quick Actions & Keyboard / Deep Link Bridge -->
       <section class="panel-card actions-card">
         <div class="panel-head">
           <h2>Device Actions</h2>
@@ -230,44 +344,122 @@
         <div class="action-buttons-row">
           <button type="button" id="act-screenshot" class="btn-action primary" data-testid="btn-screenshot" title="Download PNG screenshot of active device">
             <svg viewBox="0 0 20 20" width="14" height="14" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" d="M3 6.5A1.5 1.5 0 0 1 4.5 5h2l1.2-1.8h4.6L13.5 5h2A1.5 1.5 0 0 1 17 6.5v8A1.5 1.5 0 0 1 15.5 16h-11A1.5 1.5 0 0 1 3 14.5v-8z"/><circle cx="10" cy="10.5" r="2.7" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
-            <span>Screenshot</span>
+            <span>Photo</span>
           </button>
-          <button type="button" id="act-back" class="btn-action" title="Send Back event">Back</button>
-          <button type="button" id="act-home" class="btn-action" title="Send Home event">Home</button>
+          <button type="button" id="act-back" class="btn-action" title="Send Back event (Esc / Alt+←)">Back</button>
+          <button type="button" id="act-home" class="btn-action" title="Send Home event (Alt+H)">Home</button>
           <button type="button" id="act-refresh" class="btn-action" title="Request fresh frame">Refresh</button>
         </div>
         <form id="key-send-form" class="key-send-row" autocomplete="off">
-          <input type="text" id="key-send-input" class="input-dark" placeholder="Type text &amp; press Enter to send keys…" aria-label="Send text to device">
+          <input type="text" id="key-send-input" class="input-dark" placeholder="Type text &amp; press Enter to send…" aria-label="Send text to device">
           <button type="submit" class="btn-subtle btn-sm">Send</button>
         </form>
+        <details class="extra-actions-details">
+          <summary class="extra-actions-summary">Deep link &amp; device events</summary>
+          <form id="deeplink-form" class="key-send-row" autocomplete="off">
+            <input type="text" id="deeplink-input" class="input-xs" placeholder="myapp://path or https://…" aria-label="Open deep link or URL in running app">
+            <button type="submit" class="btn-subtle btn-sm">Open</button>
+          </form>
+          <div class="extra-actions-row">
+            <button type="button" id="act-relaunch" class="btn-subtle btn-sm">Relaunch</button>
+            <button type="button" id="act-mem-warn" class="btn-subtle btn-sm" title="Send low-memory warning to iOS UIKit app">Memory Warning</button>
+          </div>
+        </details>
       </section>
 
-      <!-- Live Logcat / OSLog / Runtime Viewer -->
+      <!-- Tabbed Inspector: Console · Network · Diagnostics · Layout -->
       <section class="panel-card logs-card">
-        <div class="panel-head">
-          <h2>Console <span class="log-sub-hint">Logcat · OSLog</span></h2>
-          <div class="log-head-actions">
-            <button type="button" id="log-copy-btn" class="btn-ghost-xs" title="Copy visible logs">Copy</button>
-            <button type="button" id="log-clear-btn" class="btn-ghost-xs" title="Clear console">Clear</button>
+        <div class="inspector-tabs" role="tablist" aria-label="Inspector panels">
+          <button type="button" class="insp-tab is-active" data-insp-tab="console" role="tab" aria-selected="true">Console <span class="tab-count" id="tab-count-console">0</span></button>
+          <button type="button" class="insp-tab" data-insp-tab="network" role="tab" aria-selected="false">Network <span class="tab-count" id="tab-count-network">0</span></button>
+          <button type="button" class="insp-tab" data-insp-tab="diagnostics" role="tab" aria-selected="false">Diag</button>
+          <button type="button" class="insp-tab" data-insp-tab="layout" role="tab" aria-selected="false">Layout</button>
+        </div>
+
+        <!-- Pane 1: Console (Logcat / OSLog / Runtime) -->
+        <div class="insp-pane" id="insp-pane-console" data-insp-pane="console">
+          <div class="log-toolbar">
+            <select id="log-platform-filter" class="select-xs" aria-label="Filter logs by platform">
+              <option value="all">All</option>
+              <option value="android">Android</option>
+              <option value="ios">iOS</option>
+              <option value="system">System</option>
+            </select>
+            <select id="log-level-filter" class="select-xs" aria-label="Filter logs by level">
+              <option value="all">All levels</option>
+              <option value="info">Info+</option>
+              <option value="warn">Warn+</option>
+              <option value="error">Error</option>
+            </select>
+            <input type="search" id="log-search-input" class="input-xs" placeholder="Filter…" aria-label="Search logs">
+          </div>
+          <div class="log-subbar">
+            <label class="inline-check"><input type="checkbox" id="log-autoscroll" checked> Auto-scroll</label>
+            <div class="log-head-actions">
+              <button type="button" id="log-save-btn" class="btn-ghost-xs" title="Download logs as .txt">Save</button>
+              <button type="button" id="log-copy-btn" class="btn-ghost-xs" title="Copy visible logs">Copy</button>
+              <button type="button" id="log-clear-btn" class="btn-ghost-xs" title="Clear console">Clear</button>
+            </div>
+          </div>
+          <div id="log-viewer" class="log-viewer" role="log" aria-live="off" data-testid="log-viewer">
+            <div class="log-empty">Runtime events, Logcat, and OSLog entries will appear here.</div>
           </div>
         </div>
-        <div class="log-toolbar">
-          <select id="log-platform-filter" class="select-xs" aria-label="Filter logs by platform">
-            <option value="all">All</option>
-            <option value="android">Android</option>
-            <option value="ios">iOS</option>
-            <option value="system">System</option>
-          </select>
-          <select id="log-level-filter" class="select-xs" aria-label="Filter logs by level">
-            <option value="all">All levels</option>
-            <option value="info">Info</option>
-            <option value="warn">Warn</option>
-            <option value="error">Error</option>
-          </select>
-          <input type="search" id="log-search-input" class="input-xs" placeholder="Filter…" aria-label="Search logs">
+
+        <!-- Pane 2: Network Inspector -->
+        <div class="insp-pane" id="insp-pane-network" data-insp-pane="network" hidden>
+          <div class="log-toolbar">
+            <select id="net-status-filter" class="select-xs" aria-label="Filter requests by status">
+              <option value="all">All</option>
+              <option value="2xx">2xx</option>
+              <option value="3xx">3xx</option>
+              <option value="4xx">4xx/5xx</option>
+              <option value="error">Errors</option>
+            </select>
+            <input type="search" id="net-search-input" class="input-xs" placeholder="Filter host or path…" aria-label="Search network requests" style="grid-column: span 2;">
+          </div>
+          <div class="log-subbar">
+            <span class="subbar-hint" id="net-summary-hint">Click a request for details</span>
+            <div class="log-head-actions">
+              <button type="button" id="net-refresh-btn" class="btn-ghost-xs" title="Fetch latest network log">Sync</button>
+              <button type="button" id="net-har-btn" class="btn-ghost-xs" title="Export recorded traffic as HAR 1.2">HAR</button>
+              <button type="button" id="net-clear-btn" class="btn-ghost-xs">Clear</button>
+            </div>
+          </div>
+          <div id="net-viewer" class="log-viewer net-viewer">
+            <div class="log-empty">App HTTP/HTTPS/WebSocket requests will appear here.</div>
+          </div>
         </div>
-        <div id="log-viewer" class="log-viewer" role="log" aria-live="polite" data-testid="log-viewer">
-          <div class="log-empty">Runtime events, Logcat, and OSLog entries will appear here.</div>
+
+        <!-- Pane 3: Diagnostics Summary -->
+        <div class="insp-pane" id="insp-pane-diagnostics" data-insp-pane="diagnostics" hidden>
+          <div class="log-subbar">
+            <span class="subbar-hint" id="diag-status-hint">Run diagnostics &amp; API report</span>
+            <div class="log-head-actions">
+              <button type="button" id="diag-refresh-btn" class="btn-ghost-xs">Refresh</button>
+              <button type="button" id="diag-copy-btn" class="btn-ghost-xs">Copy</button>
+              <button type="button" id="diag-anon-btn" class="btn-ghost-xs" title="Copy with app name, package ID, and home paths scrubbed">Anon</button>
+              <button type="button" id="diag-download-btn" class="btn-ghost-xs">Save</button>
+            </div>
+          </div>
+          <pre id="diag-viewer" class="diag-viewer">Launch an app and click Refresh to inspect VM diagnostics, missing symbols, and runtime stats.</pre>
+        </div>
+
+        <!-- Pane 4: Layout Inspector -->
+        <div class="insp-pane" id="insp-pane-layout" data-insp-pane="layout" hidden>
+          <div class="log-toolbar">
+            <input type="search" id="layout-search-input" class="input-xs" placeholder="Filter by class, text, or tag…" aria-label="Search layout elements" style="grid-column: span 2;">
+            <button type="button" id="layout-capture-btn" class="btn-subtle btn-sm">Capture</button>
+          </div>
+          <div class="log-subbar">
+            <span class="subbar-hint" id="layout-count-hint">0 elements</span>
+            <div class="log-head-actions">
+              <button type="button" id="layout-copy-btn" class="btn-ghost-xs">Copy JSON</button>
+            </div>
+          </div>
+          <div id="layout-viewer" class="log-viewer layout-viewer">
+            <div class="log-empty">Click Capture while an app is running to inspect View / Compose / SwiftUI bounds.</div>
+          </div>
         </div>
       </section>
     </aside>
@@ -295,6 +487,7 @@
           <button type="button" class="curl-tab" data-curl-tab="ephemeral" role="tab" aria-selected="false">Ephemeral</button>
           <button type="button" class="curl-tab" data-curl-tab="docker" role="tab" aria-selected="false">Linux Docker</button>
           <button type="button" class="curl-tab" data-curl-tab="headless" role="tab" aria-selected="false">Headless / CI</button>
+          <button type="button" class="curl-tab" data-curl-tab="relay" role="tab" aria-selected="false">Browser Relay</button>
         </div>
 
         <!-- Command Panes -->
@@ -316,6 +509,24 @@
           </form>
           <div id="native-connect-feedback" class="connect-feedback" role="status" aria-live="polite"></div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Network Request Details Modal -->
+  <div id="net-detail-backdrop" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="net-detail-title">
+    <div class="modal-dialog modal-compact">
+      <header class="modal-header">
+        <div class="modal-title-group">
+          <span class="modal-badge">NETWORK REQUEST</span>
+          <h2 id="net-detail-title" class="truncate">Request</h2>
+        </div>
+        <button type="button" id="net-detail-close" class="modal-close-btn" aria-label="Close request details">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        </button>
+      </header>
+      <div class="modal-body">
+        <pre id="net-detail-body" class="cmd-pre net-detail-pre"></pre>
       </div>
     </div>
   </div>

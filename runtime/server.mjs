@@ -1,10 +1,17 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { getEnvironmentInfo, resolveProjectRoot } from './env.mjs';
+import zlib from 'node:zlib';
+import {
+  defaultAppDataDir,
+  defaultTranslationCacheDir,
+  getEnvironmentInfo,
+  resolveProjectRoot,
+} from './env.mjs';
 import { EngineRegistry } from './engine-loader.mjs';
 import { frameToPngBuffer } from './png.mjs';
-import { SessionManager } from './session-manager.mjs';
+import { bundleRelaySource, createEmbeddedRelay } from './relay-bridge.mjs';
+import { RuntimeError, SessionManager } from './session-manager.mjs';
 import { attachWebSocketServer } from './ws.mjs';
 
 const MAX_UPLOAD_BYTES = 512 * 1024 * 1024; // 512MB max APK/IPA upload
@@ -14,8 +21,10 @@ const MIME_TYPES = {
   '.htm': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',
+  '.cjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
   '.wasm': 'application/wasm',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
@@ -27,17 +36,28 @@ const MIME_TYPES = {
   '.txt': 'text/plain; charset=utf-8',
   '.md': 'text/markdown; charset=utf-8',
   '.gz': 'application/gzip',
+  '.br': 'application/octet-stream',
   '.zst': 'application/zstd',
   '.tar': 'application/x-tar',
   '.zip': 'application/zip',
   '.apk': 'application/vnd.android.package-archive',
+  '.aab': 'application/octet-stream',
   '.ipa': 'application/octet-stream',
   '.dex': 'application/octet-stream',
+  '.dylib': 'application/octet-stream',
+  '.tcache': 'application/octet-stream',
+  '.dat': 'application/octet-stream',
+  '.res': 'application/octet-stream',
   '.bin': 'application/octet-stream',
   '.woff2': 'font/woff2',
   '.woff': 'font/woff',
   '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
 };
+
+const COMPRESSIBLE_EXTS = new Set(['.dylib', '.js', '.mjs', '.cjs', '.json', '.html', '.css', '.dex', '.svg', '.txt', '.md']);
+const MAX_COMPRESSED_CACHE_BYTES = 64 * 1024 * 1024;
+const MAX_COMPRESS_FILE_BYTES = 24 * 1024 * 1024;
 
 function getMimeType(filePath) {
   const ext = path.extname(filePath).toLowerCase();
@@ -48,15 +68,18 @@ function setCommonHeaders(req, res, { isCrossOriginIsolated = false } = {}) {
   const origin = req.headers.origin;
   res.setHeader('Access-Control-Allow-Origin', origin || '*');
   res.setHeader('Vary', 'Origin');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, X-Filename, X-Platform, X-Width, X-Height, X-Scale, Authorization'
+    'Content-Type, X-Filename, X-Platform, X-Width, X-Height, X-Scale, X-Config, X-Device, Authorization'
   );
   res.setHeader(
     'Access-Control-Expose-Headers',
     'X-Frame-Width, X-Frame-Height, X-Frame-Seq, X-Frame-Format, X-Frame-Render-Ms'
   );
+  if (req.headers['access-control-request-private-network']) {
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+  }
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   if (isCrossOriginIsolated) {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
@@ -64,13 +87,13 @@ function setCommonHeaders(req, res, { isCrossOriginIsolated = false } = {}) {
   }
 }
 
-function sendJson(req, res, statusCode, data) {
+function sendJson(req, res, statusCode, data, { cacheControl = 'no-cache' } = {}) {
   const body = Buffer.from(JSON.stringify(data), 'utf8');
   setCommonHeaders(req, res);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': body.length,
-    'Cache-Control': 'no-cache',
+    'Cache-Control': cacheControl,
   });
   res.end(body);
 }
@@ -79,31 +102,66 @@ function readBodyBuffer(req, maxBytes = MAX_UPLOAD_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let exceeded = false;
     req.on('data', (chunk) => {
+      if (exceeded) return;
       total += chunk.length;
       if (total > maxBytes) {
-        req.destroy();
-        reject(new Error(`Request payload exceeds limit (${Math.round(maxBytes / 1048576)}MB)`));
+        exceeded = true;
+        chunks.length = 0;
+        req.pause();
+        reject(new RuntimeError(413, 'payload-too-large', `Request payload exceeds limit (${Math.round(maxBytes / 1048576)}MB)`));
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks, total)));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (!exceeded) resolve(Buffer.concat(chunks, total));
+    });
+    req.on('error', (err) => {
+      if (!exceeded) reject(err);
+    });
   });
 }
 
+async function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
+  const buf = await readBodyBuffer(req, maxBytes);
+  if (buf.length === 0) return {};
+  try {
+    return JSON.parse(buf.toString('utf8'));
+  } catch {
+    throw new RuntimeError(400, 'invalid-json', 'Request body is not valid JSON');
+  }
+}
+
+function parseJsonHeader(raw) {
+  if (!raw) return null;
+  const str = String(raw).trim();
+  if (!str) return null;
+  try {
+    const text = !str.startsWith('{') && /^[A-Za-z0-9_-]+={0,2}$/.test(str)
+      ? Buffer.from(str, 'base64url').toString('utf8')
+      : str;
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    throw new RuntimeError(400, 'invalid-config-header', 'X-Config header must be valid JSON (or base64url JSON)');
+  }
+}
+
 /**
- * Zero-dependency binary-safe multipart/form-data parser.
+ * Zero-dependency binary-safe multipart/form-data parser with RFC 5987 filename* support
+ * and safe CRLF boundary stripping.
  */
 function parseMultipartFormData(bodyBuf, contentType) {
   const match = String(contentType || '').match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
   if (!match) {
-    throw new Error('Missing multipart boundary in Content-Type');
+    throw new RuntimeError(400, 'bad-multipart', 'Missing multipart boundary in Content-Type');
   }
   const boundary = match[1] || match[2];
   const delimiter = Buffer.from(`--${boundary}`);
-  const headerSep = Buffer.from('\r\n\r\n');
+  const headerSepCrlf = Buffer.from('\r\n\r\n');
+  const headerSepLf = Buffer.from('\n\n');
 
   const fields = {};
   let file = null;
@@ -111,29 +169,49 @@ function parseMultipartFormData(bodyBuf, contentType) {
   let pos = bodyBuf.indexOf(delimiter);
   while (pos !== -1) {
     pos += delimiter.length;
-    // End boundary "--"
     if (bodyBuf[pos] === 0x2d && bodyBuf[pos + 1] === 0x2d) break;
     if (bodyBuf[pos] === 0x0d && bodyBuf[pos + 1] === 0x0a) pos += 2;
+    else if (bodyBuf[pos] === 0x0a) pos += 1;
 
     const nextBoundary = bodyBuf.indexOf(delimiter, pos);
     if (nextBoundary === -1) break;
 
-    const part = bodyBuf.subarray(pos, nextBoundary >= 2 ? nextBoundary - 2 : nextBoundary);
-    const sepIdx = part.indexOf(headerSep);
+    let partEnd = nextBoundary;
+    if (partEnd >= pos + 2 && bodyBuf[partEnd - 2] === 0x0d && bodyBuf[partEnd - 1] === 0x0a) {
+      partEnd -= 2;
+    } else if (partEnd >= pos + 1 && bodyBuf[partEnd - 1] === 0x0a) {
+      partEnd -= 1;
+    }
+
+    const part = bodyBuf.subarray(pos, partEnd);
+    let sepIdx = part.indexOf(headerSepCrlf);
+    let sepLen = 4;
+    if (sepIdx === -1) {
+      sepIdx = part.indexOf(headerSepLf);
+      sepLen = 2;
+    }
+
     if (sepIdx !== -1) {
       const headerStr = part.subarray(0, sepIdx).toString('utf8');
-      const content = part.subarray(sepIdx + 4);
+      const content = part.subarray(sepIdx + sepLen);
       const dispMatch = headerStr.match(/content-disposition:\s*form-data;([^\r\n]+)/i);
       if (dispMatch) {
         const params = dispMatch[1];
         const nameMatch = params.match(/\bname="([^"]+)"/i);
+        const extFileNameMatch = params.match(/\bfilename\*=(?:utf-8''|UTF-8'')([^;\s]+)/i);
         const fileNameMatch = params.match(/\bfilename="([^"]*)"/i);
         const name = nameMatch ? nameMatch[1] : '';
-        if (fileNameMatch) {
-          if (!file || name === 'file' || name === 'app') {
+        let decodedFileName = null;
+        if (extFileNameMatch) {
+          try { decodedFileName = decodeURIComponent(extFileNameMatch[1]); } catch { decodedFileName = extFileNameMatch[1]; }
+        } else if (fileNameMatch) {
+          decodedFileName = fileNameMatch[1];
+        }
+        if (decodedFileName !== null) {
+          if (!file || name === 'file' || name === 'app' || name === 'apk' || name === 'ipa') {
             file = {
               fieldName: name,
-              fileName: path.basename(fileNameMatch[1]),
+              fileName: path.basename(decodedFileName || 'upload.bin'),
               bytes: Buffer.from(content),
             };
           }
@@ -150,7 +228,12 @@ function parseMultipartFormData(bodyBuf, contentType) {
 }
 
 function safeJoin(rootDir, relPath) {
-  const decoded = decodeURIComponent(relPath.replace(/^\/+/, ''));
+  let decoded;
+  try {
+    decoded = decodeURIComponent(relPath.replace(/^\/+/, ''));
+  } catch {
+    throw new RuntimeError(400, 'malformed-uri', 'URI malformed');
+  }
   const resolved = path.resolve(rootDir, decoded);
   const normalizedRoot = path.resolve(rootDir);
   if (resolved !== normalizedRoot && !resolved.startsWith(normalizedRoot + path.sep)) {
@@ -159,46 +242,13 @@ function safeJoin(rootDir, relPath) {
   return resolved;
 }
 
-function serveFile(req, res, filePath, { cacheControl = 'no-cache', isCrossOriginIsolated = true } = {}) {
-  let stat;
-  try {
-    stat = fs.statSync(filePath);
-    if (stat.isDirectory()) {
-      const indexFile = path.join(filePath, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        filePath = indexFile;
-        stat = fs.statSync(filePath);
-      } else {
-        return false;
-      }
-    }
-  } catch {
-    return false;
+function parseRectParam(raw) {
+  if (!raw) return null;
+  const parts = String(raw).split(',').map((v) => Number(v.trim()));
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
+    throw new RuntimeError(400, 'invalid-rect', 'rect must be left,top,right,bottom');
   }
-
-  setCommonHeaders(req, res, { isCrossOriginIsolated });
-  const mime = getMimeType(filePath);
-  const headers = {
-    'Content-Type': mime,
-    'Content-Length': stat.size,
-    'Cache-Control': cacheControl,
-    'Last-Modified': stat.mtime.toUTCString(),
-  };
-
-  if (req.method === 'HEAD') {
-    res.writeHead(200, headers);
-    res.end();
-    return true;
-  }
-
-  res.writeHead(200, headers);
-  const stream = fs.createReadStream(filePath);
-  stream.on('error', () => {
-    if (!res.headersSent) res.writeHead(500);
-    res.end();
-  });
-  stream.pipe(res);
-  return true;
+  return { left: parts[0], top: parts[1], right: parts[2], bottom: parts[3] };
 }
 
 function computeOrigin(req, defaultHost, defaultPort) {
@@ -218,11 +268,24 @@ export async function createNativeServer({
   host = '127.0.0.1',
   port = 8787,
   useWorkers = true,
+  idleTimeoutMs,
+  maxSessionMs,
+  appDataDir = defaultAppDataDir(),
+  cacheDir = defaultTranslationCacheDir(),
+  relayEnabled = true,
+  relayPlatform = 'both',
+  relayOrigins = [],
 } = {}) {
   const registry = new EngineRegistry(projectRoot);
   await registry.loadAll();
 
-  const sessions = new SessionManager(registry, { useWorkers });
+  const sessions = new SessionManager(registry, {
+    useWorkers,
+    ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}),
+    ...(maxSessionMs !== undefined ? { maxSessionMs } : {}),
+    appDataDir,
+    cacheDir,
+  });
 
   const webDir = path.join(projectRoot, 'web');
   const bundleDir = path.join(webDir, 'bundle');
@@ -234,8 +297,163 @@ export async function createNativeServer({
     // ignore
   }
 
-  const server = http.createServer(async (req, res) => {
+  // Bounded in-memory LRU cache for on-the-fly gzip/br compressed engine assets (.dylib, .js, .dex, .json)
+  const compressedCache = new Map();
+  let compressedCacheBytes = 0;
+
+  function getCompressedAsset(filePath, mtimeMs, encoding) {
+    const key = `${encoding}:${filePath}`;
+    const hit = compressedCache.get(key);
+    if (hit && hit.mtimeMs === mtimeMs) {
+      compressedCache.delete(key);
+      compressedCache.set(key, hit);
+      return hit.buf;
+    }
+    const raw = fs.readFileSync(filePath);
+    const buf =
+      encoding === 'br'
+        ? zlib.brotliCompressSync(raw, {
+            params: {
+              [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
+              [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
+            },
+          })
+        : zlib.gzipSync(raw, { level: 5 });
+
+    if (hit) compressedCacheBytes -= hit.buf.length;
+    compressedCache.set(key, { mtimeMs, buf });
+    compressedCacheBytes += buf.length;
+
+    while (compressedCacheBytes > MAX_COMPRESSED_CACHE_BYTES && compressedCache.size > 1) {
+      const oldestKey = compressedCache.keys().next().value;
+      const oldest = compressedCache.get(oldestKey);
+      compressedCache.delete(oldestKey);
+      if (oldest) compressedCacheBytes -= oldest.buf.length;
+    }
+    return buf;
+  }
+
+  function serveFile(req, res, filePath, { cacheControl = 'no-cache', isCrossOriginIsolated = true } = {}) {
+    let stat;
     try {
+      stat = fs.statSync(filePath);
+      if (stat.isDirectory()) {
+        const indexFile = path.join(filePath, 'index.html');
+        if (fs.existsSync(indexFile)) {
+          filePath = indexFile;
+          stat = fs.statSync(filePath);
+        } else {
+          return false;
+        }
+      }
+    } catch {
+      return false;
+    }
+
+    setCommonHeaders(req, res, { isCrossOriginIsolated });
+    const mime = getMimeType(filePath);
+    const ext = path.extname(filePath).toLowerCase();
+    const baseHeaders = {
+      'Content-Type': mime,
+      'Cache-Control': cacheControl,
+      'Last-Modified': stat.mtime.toUTCString(),
+      'Accept-Ranges': 'bytes',
+    };
+
+    // HTTP Range support (206 Partial Content) for large demo APKs/IPAs and assets
+    const rangeHeader = req.headers.range;
+    if (req.method === 'GET' && rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader.trim())) {
+      const [startStr, endStr] = rangeHeader.trim().slice(6).split('-');
+      let start = startStr ? Number(startStr) : 0;
+      let end = endStr ? Number(endStr) : stat.size - 1;
+      if (!startStr && endStr) {
+        const suffix = Number(endStr);
+        start = Math.max(0, stat.size - suffix);
+        end = stat.size - 1;
+      }
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || start >= stat.size) {
+        res.writeHead(416, { ...baseHeaders, 'Content-Range': `bytes */${stat.size}` });
+        res.end();
+        return true;
+      }
+      end = Math.min(end, stat.size - 1);
+      res.writeHead(206, {
+        ...baseHeaders,
+        'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+        'Content-Length': end - start + 1,
+      });
+      const stream = fs.createReadStream(filePath, { start, end });
+      stream.on('error', () => {
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+      });
+      stream.pipe(res);
+      return true;
+    }
+
+    // On-the-fly gzip/br compression for large compressible text/JS/dylib/DEX assets
+    const acceptEnc = String(req.headers['accept-encoding'] || '').toLowerCase();
+    if (
+      req.method === 'GET' &&
+      !rangeHeader &&
+      stat.size >= 1024 &&
+      stat.size <= MAX_COMPRESS_FILE_BYTES &&
+      COMPRESSIBLE_EXTS.has(ext)
+    ) {
+      const chosenEnc = acceptEnc.includes('gzip') ? 'gzip' : acceptEnc.includes('br') ? 'br' : null;
+      if (chosenEnc) {
+        try {
+          const compressed = getCompressedAsset(filePath, stat.mtimeMs, chosenEnc);
+          res.writeHead(200, {
+            ...baseHeaders,
+            'Content-Encoding': chosenEnc,
+            'Content-Length': compressed.length,
+            Vary: 'Origin, Accept-Encoding',
+          });
+          res.end(compressed);
+          return true;
+        } catch {
+          // Fall through to raw streaming
+        }
+      }
+    }
+
+    const headers = { ...baseHeaders, 'Content-Length': stat.size };
+    if (req.method === 'HEAD') {
+      res.writeHead(200, headers);
+      res.end();
+      return true;
+    }
+
+    res.writeHead(200, headers);
+    const stream = fs.createReadStream(filePath);
+    stream.on('error', () => {
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    });
+    stream.pipe(res);
+    return true;
+  }
+
+  let server;
+  const relay = createEmbeddedRelay({
+    enabled: relayEnabled,
+    platform: relayPlatform,
+    port,
+    origins: relayOrigins,
+    getAddress: () => server?.address?.() || { address: host, port },
+  });
+
+  server = http.createServer(async (req, res) => {
+    try {
+      const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || `${host}:${port}`}`);
+      const pathname = parsedUrl.pathname;
+
+      // 0. Co-hosted APK/iOS Lab Relay routes (<label>.localhost, /hello, /?url=..., /simctl/exec)
+      if (relay.handleHttp(req, res, parsedUrl)) {
+        return;
+      }
+
       if (req.method === 'OPTIONS') {
         setCommonHeaders(req, res);
         res.writeHead(204);
@@ -243,8 +461,20 @@ export async function createNativeServer({
         return;
       }
 
-      const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || `${host}:${port}`}`);
-      const pathname = parsedUrl.pathname;
+      // 0b. Standalone zero-install relay script (/tools/apk-lab-relay.cjs)
+      if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/tools/apk-lab-relay.cjs') {
+        const src = bundleRelaySource();
+        const buf = Buffer.from(src, 'utf8');
+        setCommonHeaders(req, res);
+        res.writeHead(200, {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'Content-Length': buf.length,
+          'Cache-Control': 'no-cache',
+        });
+        if (req.method === 'HEAD') res.end();
+        else res.end(buf);
+        return;
+      }
 
       // 1. Dynamic zero-install curl script with injected origin URL
       if ((req.method === 'GET' || req.method === 'HEAD') && pathname === '/run.sh') {
@@ -284,7 +514,6 @@ export async function createNativeServer({
 
       // 3. Health API
       if (req.method === 'GET' && pathname === '/api/health') {
-        // Refresh missing engines lazily so engines built after server boot appear immediately
         if (!registry.getEngine('android')?.available || !registry.getEngine('ios')?.available) {
           await registry.loadAll();
         }
@@ -296,6 +525,7 @@ export async function createNativeServer({
           ...env,
           activeSessions: sessions.sessions.size,
           engines: registry.getStatuses(),
+          relay: relay.info(),
         });
         return;
       }
@@ -324,6 +554,9 @@ export async function createNativeServer({
           const contentType = String(req.headers['content-type'] || '').toLowerCase();
           const bodyBuf = await readBodyBuffer(req);
 
+          const headerConfig = parseJsonHeader(req.headers['x-config'] || parsedUrl.searchParams.get('config'));
+          const headerDevice = parseJsonHeader(req.headers['x-device']);
+
           let sessionOpts = {
             width: Number(parsedUrl.searchParams.get('width') || req.headers['x-width'] || 390),
             height: Number(parsedUrl.searchParams.get('height') || req.headers['x-height'] || 844),
@@ -331,24 +564,67 @@ export async function createNativeServer({
             platformHint: parsedUrl.searchParams.get('platform') || req.headers['x-platform'] || undefined,
             demoId: parsedUrl.searchParams.get('demoId') || undefined,
             fileName: parsedUrl.searchParams.get('filename') || undefined,
+            config: headerConfig || {},
+            device: headerDevice || undefined,
           };
 
           if (contentType.includes('application/json')) {
-            const payload = bodyBuf.length > 0 ? JSON.parse(bodyBuf.toString('utf8')) : {};
+            let payload = {};
+            if (bodyBuf.length > 0) {
+              try {
+                payload = JSON.parse(bodyBuf.toString('utf8'));
+              } catch {
+                throw new RuntimeError(400, 'invalid-json', 'Request body is not valid JSON');
+              }
+            }
+            const {
+              demoId,
+              demo,
+              inputPath,
+              appPath,
+              fileName,
+              filename,
+              platform,
+              width,
+              height,
+              scale,
+              headless,
+              bytesBase64,
+              config,
+              device,
+              ...restConfig
+            } = payload || {};
+
             sessionOpts = {
               ...sessionOpts,
-              demoId: payload.demoId || payload.demo || sessionOpts.demoId,
-              inputPath: payload.inputPath || payload.appPath,
-              fileName: payload.fileName || payload.filename || sessionOpts.fileName,
-              platformHint: payload.platform || sessionOpts.platformHint,
-              width: Number(payload.width || sessionOpts.width),
-              height: Number(payload.height || sessionOpts.height),
-              scale: Number(payload.scale || sessionOpts.scale),
-              headless: payload.headless ?? true,
-              bytes: payload.bytesBase64 ? Buffer.from(payload.bytesBase64, 'base64') : undefined,
+              demoId: demoId || demo || sessionOpts.demoId,
+              inputPath: inputPath || appPath,
+              fileName: fileName || filename || sessionOpts.fileName,
+              platformHint: platform || sessionOpts.platformHint,
+              width: Number(width || sessionOpts.width),
+              height: Number(height || sessionOpts.height),
+              scale: Number(scale || sessionOpts.scale),
+              headless: headless ?? true,
+              bytes: bytesBase64 ? Buffer.from(bytesBase64, 'base64') : undefined,
+              device: device ?? sessionOpts.device,
+              config: {
+                ...sessionOpts.config,
+                ...restConfig,
+                ...(config && typeof config === 'object' ? config : {}),
+              },
             };
           } else if (contentType.includes('multipart/form-data')) {
             const { fields, file } = parseMultipartFormData(bodyBuf, req.headers['content-type']);
+            let parsedConfig = {};
+            if (fields.config) {
+              try { parsedConfig = JSON.parse(fields.config); }
+              catch { throw new RuntimeError(400, 'invalid-config', 'multipart config field is not valid JSON'); }
+            }
+            let parsedDevice;
+            if (fields.device) {
+              try { parsedDevice = JSON.parse(fields.device); }
+              catch { parsedDevice = fields.device; }
+            }
             sessionOpts = {
               ...sessionOpts,
               demoId: fields.demoId || fields.demo || sessionOpts.demoId,
@@ -358,9 +634,10 @@ export async function createNativeServer({
               scale: Number(fields.scale || sessionOpts.scale),
               fileName: file?.fileName || fields.fileName || sessionOpts.fileName,
               bytes: file?.bytes,
+              device: parsedDevice ?? sessionOpts.device,
+              config: { ...sessionOpts.config, ...parsedConfig },
             };
           } else {
-            // Raw binary upload (application/octet-stream or unspecified)
             const rawHeaderName = req.headers['x-filename'];
             let decodedName = sessionOpts.fileName;
             if (rawHeaderName) {
@@ -383,21 +660,23 @@ export async function createNativeServer({
         }
       }
 
-      // 6. Single session routes: /api/sessions/:id, /frame, /input
-      const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)(?:\/(frame|input))?$/);
+      // 6. Single session routes: /api/sessions/:id[/:action]
+      const sessionMatch = pathname.match(
+        /^\/api\/sessions\/([^/]+)(?:\/(frame|input|config|relaunch|intent|open-url|memory-warning|layout-bounds|view-tree|diagnostics|network|network-rules|plugin-query))?$/
+      );
       if (sessionMatch) {
         const sessionId = decodeURIComponent(sessionMatch[1]);
         const action = sessionMatch[2] || null;
         const session = sessions.get(sessionId);
 
         if (!session) {
-          sendJson(req, res, 404, { ok: false, error: `Session "${sessionId}" not found` });
+          sendJson(req, res, 404, { ok: false, code: 'session-not-found', error: `Session "${sessionId}" not found` });
           return;
         }
 
         if (!action && req.method === 'GET') {
           const stats = await session.getStats();
-          sendJson(req, res, 200, { ok: true, session: { ...session.toSummary(), stats } });
+          sendJson(req, res, 200, { ok: true, session: { ...session.toSummary(), stats, config: session.getConfig() } });
           return;
         }
 
@@ -407,15 +686,136 @@ export async function createNativeServer({
           return;
         }
 
+        if (action === 'config') {
+          if (req.method === 'GET') {
+            sendJson(req, res, 200, { ok: true, config: session.getConfig() });
+            return;
+          }
+          if (req.method === 'PATCH' || req.method === 'POST') {
+            const patch = await readJsonBody(req);
+            const resObj = await session.setDevice(patch);
+            sendJson(req, res, 200, { ok: true, config: session.getConfig(), ...resObj });
+            return;
+          }
+        }
+
+        if (action === 'relaunch' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const result = await session.relaunch(body);
+          sendJson(req, res, 200, { ok: true, session: session.toSummary(), ...result });
+          return;
+        }
+
+        if (action === 'intent' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          const result = await session.openIntent(body);
+          sendJson(req, res, 200, { ok: true, ...result });
+          return;
+        }
+
+        if (action === 'open-url' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          if (!body?.url || typeof body.url !== 'string') {
+            throw new RuntimeError(400, 'missing-url', 'open-url requires { url: "..." }');
+          }
+          const result = await session.openURL(body.url);
+          sendJson(req, res, 200, { ok: true, ...result });
+          return;
+        }
+
+        if (action === 'memory-warning' && req.method === 'POST') {
+          const result = await session.memoryWarning();
+          sendJson(req, res, 200, { ok: true, ...result });
+          return;
+        }
+
+        if (action === 'layout-bounds' && req.method === 'GET') {
+          const bounds = await session.getLayoutBounds();
+          sendJson(req, res, 200, { ok: true, ...bounds });
+          return;
+        }
+
+        if (action === 'view-tree' && req.method === 'GET') {
+          const maxNodes = Number(parsedUrl.searchParams.get('maxNodes') || 1000);
+          const tree = await session.getViewTree({ maxNodes });
+          sendJson(req, res, 200, { ok: true, tree });
+          return;
+        }
+
+        if (action === 'diagnostics' && req.method === 'GET') {
+          const diagnostics = await session.getDiagnostics();
+          sendJson(req, res, 200, { ok: true, diagnostics });
+          return;
+        }
+
+        if (action === 'network' && req.method === 'GET') {
+          const net = await session.getNetworkLog();
+          sendJson(req, res, 200, { ok: true, ...net });
+          return;
+        }
+
+        if (action === 'network-rules' && req.method === 'POST') {
+          const rules = await readJsonBody(req);
+          const result = await session.setNetworkRules(rules);
+          sendJson(req, res, 200, { ok: true, ...result });
+          return;
+        }
+
+        if (action === 'plugin-query' && req.method === 'POST') {
+          const body = await readJsonBody(req);
+          if (!body?.query) throw new RuntimeError(400, 'missing-query', 'plugin-query requires { query, args? }');
+          const result = await session.pluginQuery(body.query, body.args ?? {});
+          sendJson(req, res, 200, { ok: true, ...result });
+          return;
+        }
+
         if (action === 'frame' && req.method === 'GET') {
           const cachedOnly = parsedUrl.searchParams.get('cached') === '1';
-          const frame = cachedOnly && session.latestFrame ? session.latestFrame : await session.pullFrame();
+          const sinceSeqRaw = parsedUrl.searchParams.get('sinceSeq');
+          const sinceSeq = sinceSeqRaw !== null ? Number(sinceSeqRaw) : null;
+          const requestedFormat = (parsedUrl.searchParams.get('format') || '').toLowerCase();
+          const rect = parseRectParam(parsedUrl.searchParams.get('rect') || parsedUrl.searchParams.get('crop'));
+          const padding = Number(parsedUrl.searchParams.get('padding') || 0);
+          const elementKey = parsedUrl.searchParams.get('elementKey') || undefined;
+          const text = parsedUrl.searchParams.get('text') || undefined;
+          const maxWidth = parsedUrl.searchParams.get('maxWidth') ? Number(parsedUrl.searchParams.get('maxWidth')) : undefined;
+          const scale = parsedUrl.searchParams.get('scale') ? Number(parsedUrl.searchParams.get('scale')) : undefined;
+          const quality = parsedUrl.searchParams.get('quality') ? Number(parsedUrl.searchParams.get('quality')) : undefined;
+          const statusBarParam = parsedUrl.searchParams.get('statusBar');
+          const statusBar = statusBarParam === null ? undefined : statusBarParam !== '0' && statusBarParam !== 'false';
+          const hasCustomOpts = Boolean(rect || elementKey || text || maxWidth || scale || quality || statusBar !== undefined);
+
+          let frame;
+          if (hasCustomOpts) {
+            frame = await session.pullFrame({
+              format: requestedFormat === 'png' || requestedFormat === 'jpeg' || requestedFormat === 'webp' ? requestedFormat : 'png',
+              crop: rect,
+              rect,
+              padding,
+              elementKey,
+              text,
+              maxWidth,
+              scale,
+              quality,
+              statusBar,
+            });
+          } else {
+            frame = cachedOnly && session.latestFrame ? session.latestFrame : await session.pullFrame();
+          }
+
           if (!frame) {
-            sendJson(req, res, 503, { ok: false, error: 'No frame available yet' });
+            sendJson(req, res, 503, { ok: false, code: 'no-frame', error: 'No frame available yet' });
             return;
           }
 
-          const requestedFormat = (parsedUrl.searchParams.get('format') || '').toLowerCase();
+          if (Number.isFinite(sinceSeq) && frame.seq <= sinceSeq && !hasCustomOpts) {
+            setCommonHeaders(req, res);
+            res.setHeader('X-Frame-Seq', String(frame.seq));
+            res.writeHead(304, { 'Cache-Control': 'no-store' });
+            res.end();
+            return;
+          }
+
           setCommonHeaders(req, res);
           res.setHeader('X-Frame-Width', String(frame.width));
           res.setHeader('X-Frame-Height', String(frame.height));
@@ -431,16 +831,22 @@ export async function createNativeServer({
                 ? frame.data
                 : Buffer.from(frame.data).toString('utf8')
               : Buffer.from(frame.data).toString('base64');
-            sendJson(req, res, 200, {
-              ok: true,
-              width: frame.width,
-              height: frame.height,
-              seq: frame.seq,
-              format: frame.format,
-              renderMs: frame.renderMs,
-              timestampMs: frame.timestampMs,
-              ...(isText ? { text: dataPayload } : { dataBase64: dataPayload }),
-            });
+            sendJson(
+              req,
+              res,
+              200,
+              {
+                ok: true,
+                width: frame.width,
+                height: frame.height,
+                seq: frame.seq,
+                format: frame.format,
+                renderMs: frame.renderMs,
+                timestampMs: frame.timestampMs,
+                ...(isText ? { text: dataPayload } : { dataBase64: dataPayload }),
+              },
+              { cacheControl: 'no-store' }
+            );
             return;
           }
 
@@ -455,16 +861,19 @@ export async function createNativeServer({
             return;
           }
 
-          // Native / raw format
           res.setHeader('X-Frame-Format', frame.format);
           const contentType =
             frame.format === 'png'
               ? 'image/png'
-              : frame.format === 'svg'
-                ? 'image/svg+xml; charset=utf-8'
-                : frame.format === 'html'
-                  ? 'text/html; charset=utf-8'
-                  : 'application/octet-stream';
+              : frame.format === 'jpeg' || frame.format === 'jpg'
+                ? 'image/jpeg'
+                : frame.format === 'webp'
+                  ? 'image/webp'
+                  : frame.format === 'svg'
+                    ? 'image/svg+xml; charset=utf-8'
+                    : frame.format === 'html'
+                      ? 'text/html; charset=utf-8'
+                      : 'application/octet-stream';
           const outBuf = typeof frame.data === 'string' ? Buffer.from(frame.data, 'utf8') : Buffer.from(frame.data);
           res.writeHead(200, {
             'Content-Type': contentType,
@@ -475,8 +884,7 @@ export async function createNativeServer({
         }
 
         if (action === 'input' && req.method === 'POST') {
-          const bodyBuf = await readBodyBuffer(req, 1024 * 1024);
-          const event = bodyBuf.length > 0 ? JSON.parse(bodyBuf.toString('utf8')) : {};
+          const event = await readJsonBody(req, 1024 * 1024);
           const result = await session.sendInput(event);
           sendJson(req, res, 200, { ok: true, result: result ?? null });
           return;
@@ -496,7 +904,7 @@ export async function createNativeServer({
         return;
       }
 
-      // 8. Static mount: /engines/<platform>/* (checks engines/<p>/web/* first, then engines/<p>/* for web-adapter.mjs & sibling assets)
+      // 8. Static mount: /engines/<platform>/*
       const engineRoute = pathname.match(/^\/engines\/(android|ios)\/(.*)$/);
       if ((req.method === 'GET' || req.method === 'HEAD') && engineRoute) {
         const [, platform, rel] = engineRoute;
@@ -512,6 +920,13 @@ export async function createNativeServer({
         if (inEngine && serveFile(req, res, inEngine, { cacheControl: 'no-cache', isCrossOriginIsolated: true })) {
           return;
         }
+        // Optional build-info.json absent in source checkouts -> 204 prevents noisy browser 404s
+        if (pathname.endsWith('/build-info.json')) {
+          setCommonHeaders(req, res, { isCrossOriginIsolated: true });
+          res.writeHead(204, { 'Cache-Control': 'no-store' });
+          res.end();
+          return;
+        }
         sendJson(req, res, 404, { ok: false, error: `Engine asset not found: ${pathname}` });
         return;
       }
@@ -524,7 +939,13 @@ export async function createNativeServer({
           return;
         }
 
-        // Clean built-in fallback page if web/index.html is not yet present
+        if (pathname === '/build-info.json' || pathname === '/favicon.ico') {
+          setCommonHeaders(req, res, { isCrossOriginIsolated: true });
+          res.writeHead(204, { 'Cache-Control': 'no-store' });
+          res.end();
+          return;
+        }
+
         if (pathname === '/' || pathname === '/index.html') {
           const origin = computeOrigin(req, host, server.address()?.port || port);
           const html = `<!doctype html>
@@ -544,11 +965,21 @@ export async function createNativeServer({
         }
       }
 
-      sendJson(req, res, 404, { ok: false, error: `Not found: ${req.method} ${pathname}` });
+      sendJson(req, res, 404, { ok: false, code: 'not-found', error: `Not found: ${req.method} ${pathname}` });
     } catch (err) {
       if (!res.headersSent) {
-        const status = /not found/i.test(err?.message || '') ? 404 : /limit/i.test(err?.message || '') ? 413 : 400;
-        sendJson(req, res, status, { ok: false, error: err?.message || String(err) });
+        const status =
+          Number.isInteger(err?.status) && err.status >= 400 && err.status < 600
+            ? err.status
+            : 400;
+        const payload = {
+          ok: false,
+          ...(err?.code ? { code: err.code } : {}),
+          error: err?.message || String(err),
+          ...(err?.details !== undefined ? { details: err.details } : {}),
+        };
+        if (status === 413) res.setHeader('Connection', 'close');
+        sendJson(req, res, status, payload);
       } else {
         res.end();
       }
@@ -556,6 +987,7 @@ export async function createNativeServer({
   });
 
   // Attach zero-dependency RFC 6455 binary WebSocket server at /ws/session/:id
+  // with fallback to co-hosted APK/iOS Lab Relay upgrades (/mux, /tcp, /webview, /adb, /simctl)
   attachWebSocketServer(server, {
     match: (url) => {
       const m = url.pathname.match(/^\/ws\/session\/([^/]+)$/);
@@ -564,7 +996,7 @@ export async function createNativeServer({
     onConnection: (ws, _req, url, { sessionId }) => {
       const session = sessions.get(sessionId);
       if (!session) {
-        ws.sendJson({ type: 'error', message: `Session "${sessionId}" not found` });
+        ws.sendJson({ type: 'error', code: 'session-not-found', message: `Session "${sessionId}" not found` });
         ws.close(1008, 'Session not found');
         return;
       }
@@ -572,6 +1004,7 @@ export async function createNativeServer({
       const compress = compressParam !== '0' && compressParam !== 'false';
       session.attachClient(ws, { compress });
     },
+    fallback: (req, socket, head, url) => relay.handleUpgrade(req, socket, head, url),
   });
 
   async function listen() {
@@ -583,6 +1016,7 @@ export async function createNativeServer({
       });
     });
     const addr = server.address();
+    relay.setBoundPort(addr.port);
     return {
       host: addr.address,
       port: addr.port,
@@ -591,9 +1025,13 @@ export async function createNativeServer({
   }
 
   async function close() {
+    relay.close();
     await sessions.stopAll();
-    await new Promise((resolve) => server.close(() => resolve()));
+    await new Promise((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
   }
 
-  return { server, registry, sessions, listen, close };
+  return { server, registry, sessions, relay, listen, close };
 }

@@ -3,15 +3,44 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
+import { workerHeapMb } from './env.mjs';
 import {
   FRAME_FORMAT,
   FORMAT_STRING_TO_CODE,
   encodeMblfFrame,
   fastFrameSignature,
   maybeCompressRgbaForWire,
+  maybeCompressRgbaForWireAsync,
 } from './png.mjs';
 
 const WORKER_SCRIPT = new URL('./session-worker.mjs', import.meta.url);
+
+export class RuntimeError extends Error {
+  constructor(status, code, message, details) {
+    super(message);
+    this.name = 'RuntimeError';
+    this.status = status;
+    this.code = code;
+    if (details !== undefined) this.details = details;
+  }
+}
+
+function hydrateError(msg, fallbackMessage = 'Session error') {
+  const err = new Error(msg?.error || fallbackMessage);
+  if (Number.isInteger(msg?.status)) err.status = msg.status;
+  if (typeof msg?.code === 'string') err.code = msg.code;
+  if (msg?.details !== undefined) err.details = msg.details;
+  if (msg?.exit !== undefined) err.exit = msg.exit;
+  return err;
+}
+
+function isCleanExitZeroError(platform, err) {
+  if (platform !== 'ios' || !err) return false;
+  if (err.exit && err.exit.code === 0) return true;
+  if (err.exitCode === 0) return true;
+  const msg = String(err.message || '');
+  return /\bexit status 0\b/i.test(msg);
+}
 
 function normalizeFrameData(frame, fallbackSeq = 0) {
   if (!frame) return null;
@@ -36,16 +65,70 @@ function normalizeFrameData(frame, fallbackSeq = 0) {
   };
 }
 
+function buildAdapterCreateOptions(options, platform, callbacks) {
+  let inputBytes;
+  if (options.bytes) {
+    inputBytes = new Uint8Array(options.bytes.byteLength);
+    inputBytes.set(options.bytes);
+  }
+  const cfg = options.config && typeof options.config === 'object' ? options.config : {};
+  const dev = options.device && typeof options.device === 'object' ? options.device : {};
+  return {
+    ...cfg,
+    ...dev,
+    config: cfg,
+    device: options.device ?? cfg.device,
+    inputPath: options.inputPath,
+    bytes: inputBytes,
+    fileName: options.fileName,
+    width: options.width,
+    height: options.height,
+    scale: options.scale,
+    headless: options.headless ?? true,
+    appDataDir: options.appDataDir ?? cfg.appDataDir ?? null,
+    cacheDir: options.cacheDir ?? cfg.cacheDir ?? null,
+    darkTheme: options.darkTheme ?? cfg.darkTheme ?? cfg.dark ?? dev.darkTheme ?? dev.dark,
+    dark: options.dark ?? cfg.dark ?? cfg.darkTheme ?? dev.dark ?? dev.darkTheme,
+    orientation: options.orientation ?? cfg.orientation ?? dev.orientation,
+    locale: options.locale ?? cfg.locale ?? dev.locale,
+    region: options.region ?? cfg.region ?? dev.region,
+    timeZone: options.timeZone ?? cfg.timeZone ?? dev.timeZone,
+    fontScale: options.fontScale ?? cfg.fontScale ?? dev.fontScale,
+    dynamicType: options.dynamicType ?? cfg.dynamicType ?? dev.dynamicType,
+    animatorScale: options.animatorScale ?? cfg.animatorScale ?? dev.animatorScale,
+    battery: options.battery ?? cfg.battery ?? dev.battery,
+    charging: options.charging ?? cfg.charging ?? dev.charging,
+    connectivity: options.connectivity ?? cfg.connectivity ?? dev.connectivity,
+    navigation: options.navigation ?? cfg.navigation ?? dev.navigation,
+    tolerateMissing: options.tolerateMissing ?? cfg.tolerateMissing ?? cfg.tolerate,
+    tolerate: options.tolerate ?? cfg.tolerate ?? cfg.tolerateMissing,
+    launchArgs: options.launchArgs ?? cfg.launchArgs,
+    arm64Native: options.arm64Native ?? cfg.arm64Native,
+    activity: options.activity ?? cfg.activity,
+    network: options.network ?? cfg.network,
+    cgRasterWasm: options.cgRasterWasm ?? cfg.cgRasterWasm,
+    translateOnWorkers: options.translateOnWorkers ?? cfg.translateOnWorkers,
+    onFrame: (frame) => callbacks.onFrame?.(frame),
+    onLog: (log) => callbacks.onLog?.(log),
+    onState: (state) => callbacks.onState?.(state),
+    onNetwork: (entry) => callbacks.onNetwork?.(entry),
+    onDiagnostics: (diag) => callbacks.onDiagnostics?.(diag),
+  };
+}
+
 class WorkerSessionBackend {
-  constructor(adapterPath, platform, options, callbacks) {
+  constructor(adapterPath, platform, options, callbacks, { startTimeoutMs = 120000 } = {}) {
     this.adapterPath = adapterPath;
     this.platform = platform;
     this.options = options;
     this.callbacks = callbacks;
+    this.startTimeoutMs = startTimeoutMs;
     this.worker = null;
     this._rpcSeq = 0;
     this._pending = new Map();
     this._readyPromise = null;
+    this._stopping = false;
+    this._initialized = false;
   }
 
   async init() {
@@ -58,6 +141,10 @@ class WorkerSessionBackend {
       transferList = [copy.buffer];
     }
 
+    const maxOldGenerationSizeMb = workerHeapMb({
+      budgetMiB: Number(opts.config?.memoryMiB || 0),
+    });
+
     this.worker = new Worker(WORKER_SCRIPT, {
       workerData: {
         adapterPath: this.adapterPath,
@@ -65,27 +152,46 @@ class WorkerSessionBackend {
         options: opts,
       },
       transferList,
+      execArgv: [],
+      resourceLimits: {
+        maxOldGenerationSizeMb,
+        maxYoungGenerationSizeMb: 64,
+        stackSizeMb: 16,
+      },
     });
 
     this._readyPromise = new Promise((resolve, reject) => {
+      const cleanupInit = () => {
+        this.worker?.off('message', onInitMsg);
+        this.worker?.off('error', onInitErr);
+        this.worker?.off('exit', onInitExit);
+      };
       const onInitMsg = (msg) => {
         if (msg?.type === 'ready') {
-          this.worker.off('message', onInitMsg);
+          cleanupInit();
+          this._initialized = true;
           resolve();
         } else if (msg?.type === 'init-error') {
-          this.worker.off('message', onInitMsg);
-          reject(new Error(msg.error || 'Worker initialization failed'));
+          cleanupInit();
+          reject(hydrateError(msg, 'Worker initialization failed'));
         }
       };
-      this.worker.on('message', onInitMsg);
-      this.worker.once('error', reject);
-      this.worker.once('exit', (code) => {
+      const onInitErr = (err) => {
+        cleanupInit();
+        reject(err);
+      };
+      const onInitExit = (code) => {
+        cleanupInit();
         if (code !== 0) {
           reject(new Error(`Session worker exited during init with code ${code}`));
         }
-      });
+      };
+      this.worker.on('message', onInitMsg);
+      this.worker.on('error', onInitErr);
+      this.worker.on('exit', onInitExit);
     });
 
+    // Steady-state message, error, and exit listeners (never allow uncaught worker 'error' to crash the server)
     this.worker.on('message', (msg) => {
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'rpc-res') {
@@ -93,31 +199,58 @@ class WorkerSessionBackend {
         if (!entry) return;
         this._pending.delete(msg.rpcId);
         if (msg.ok) entry.resolve(msg.result);
-        else entry.reject(new Error(msg.error || 'Worker RPC failed'));
+        else entry.reject(hydrateError(msg, 'Worker RPC failed'));
       } else if (msg.type === 'event') {
         if (msg.event === 'frame') this.callbacks.onFrame?.(msg.frame);
         else if (msg.event === 'log') this.callbacks.onLog?.(msg.log);
         else if (msg.event === 'state') this.callbacks.onState?.(msg.state);
+        else if (msg.event === 'network') this.callbacks.onNetwork?.(msg.entry);
+        else if (msg.event === 'diagnostics') this.callbacks.onDiagnostics?.(msg.diagnostics);
       }
+    });
+
+    this.worker.on('error', (err) => {
+      if (!this._initialized || this._stopping) return;
+      const oom = err?.code === 'ERR_WORKER_OUT_OF_MEMORY';
+      const message = oom ? `Worker out of memory (limit ${maxOldGenerationSizeMb} MiB)` : (err?.message || String(err));
+      for (const [, pending] of this._pending) {
+        pending.reject(new RuntimeError(500, oom ? 'worker-oom' : 'worker-error', message));
+      }
+      this._pending.clear();
+      this.callbacks.onCrash?.({ code: oom ? 'worker-oom' : 'worker-error', message });
     });
 
     this.worker.on('exit', (code) => {
       for (const [, pending] of this._pending) {
-        pending.reject(new Error(`Worker exited (code ${code})`));
+        pending.reject(new RuntimeError(409, 'worker-exited', `Worker exited (code ${code})`));
       }
       this._pending.clear();
+      const wasInit = this._initialized;
+      this.worker = null;
+      if (wasInit && !this._stopping) {
+        this.callbacks.onCrash?.({
+          code: 'worker-exited',
+          exitCode: code,
+          message: `Session worker exited unexpectedly (code ${code})`,
+        });
+      }
     });
 
-    await this._readyPromise;
+    try {
+      await this._readyPromise;
+    } catch (err) {
+      await this.stop().catch(() => {});
+      throw err;
+    }
   }
 
   _call(cmd, payload, timeoutMs = 30000) {
-    if (!this.worker) return Promise.reject(new Error('Worker not started'));
+    if (!this.worker) return Promise.reject(new RuntimeError(409, 'session-not-running', 'Worker not running'));
     const rpcId = ++this._rpcSeq;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this._pending.delete(rpcId);
-        reject(new Error(`Session worker command "${cmd}" timed out after ${timeoutMs}ms`));
+        reject(new RuntimeError(408, 'worker-timeout', `Session worker command "${cmd}" timed out after ${timeoutMs}ms`));
       }, timeoutMs);
       if (timer.unref) timer.unref();
       this._pending.set(rpcId, {
@@ -135,15 +268,59 @@ class WorkerSessionBackend {
   }
 
   start() {
-    return this._call('start', null, 60000);
+    return this._call('start', null, this.startTimeoutMs);
   }
 
-  getFrame() {
-    return this._call('getFrame', null, 15000);
+  getFrame(opts = {}) {
+    return this._call('getFrame', opts, 20000);
   }
 
   sendInput(event) {
     return this._call('sendInput', event, 15000);
+  }
+
+  setDevice(patch) {
+    return this._call('setDevice', patch, 15000);
+  }
+
+  relaunch(opts) {
+    return this._call('relaunch', opts, this.startTimeoutMs);
+  }
+
+  openIntent(intent) {
+    return this._call('openIntent', intent, 15000);
+  }
+
+  openURL(url) {
+    return this._call('openURL', { url }, 15000);
+  }
+
+  memoryWarning() {
+    return this._call('memoryWarning', null, 10000);
+  }
+
+  getLayoutBounds(opts) {
+    return this._call('getLayoutBounds', opts, 15000);
+  }
+
+  getViewTree(opts) {
+    return this._call('getViewTree', opts, 15000);
+  }
+
+  getDiagnostics() {
+    return this._call('getDiagnostics', null, 15000);
+  }
+
+  getNetworkLog() {
+    return this._call('getNetworkLog', null, 10000);
+  }
+
+  setNetworkRules(rules) {
+    return this._call('setNetworkRules', rules, 10000);
+  }
+
+  pluginQuery(query, args) {
+    return this._call('pluginQuery', { query, args }, 15000);
   }
 
   getStats() {
@@ -151,14 +328,18 @@ class WorkerSessionBackend {
   }
 
   async stop() {
-    if (!this.worker) return;
+    this._stopping = true;
+    const w = this.worker;
+    if (!w) return;
     try {
-      await this._call('stop', null, 3000);
+      if (this._initialized) {
+        await this._call('stop', null, 3000);
+      }
     } catch {
       // ignore
     }
     try {
-      await this.worker.terminate();
+      await w.terminate();
     } catch {
       // ignore
     }
@@ -176,23 +357,8 @@ class InProcessSessionBackend {
   }
 
   async init() {
-    let inputBytes;
-    if (this.options.bytes) {
-      inputBytes = new Uint8Array(this.options.bytes.byteLength);
-      inputBytes.set(this.options.bytes);
-    }
-    this.session = await this.adapter.createSession({
-      inputPath: this.options.inputPath,
-      bytes: inputBytes,
-      fileName: this.options.fileName,
-      width: this.options.width,
-      height: this.options.height,
-      scale: this.options.scale,
-      headless: this.options.headless ?? true,
-      onFrame: (frame) => this.callbacks.onFrame?.(frame),
-      onLog: (log) => this.callbacks.onLog?.(log),
-      onState: (state) => this.callbacks.onState?.(state),
-    });
+    const createOpts = buildAdapterCreateOptions(this.options, this.platform, this.callbacks);
+    this.session = await this.adapter.createSession(createOpts);
   }
 
   async start() {
@@ -201,21 +367,110 @@ class InProcessSessionBackend {
     try {
       initialFrame = await this.session.getFrame();
     } catch {
-      // optional
+      // optional or CLI binary without console frame
     }
     return { info, initialFrame };
   }
 
-  getFrame() {
-    return this.session.getFrame();
+  getFrame(opts = {}) {
+    return this.session.getFrame(opts);
   }
 
   sendInput(event) {
     return this.session.sendInput(event);
   }
 
+  async setDevice(patch) {
+    const fn = this.session?.setDevice || this.session?.configure;
+    if (typeof fn !== 'function') return { supported: false, applied: false };
+    const result = await fn.call(this.session, patch || {});
+    return { supported: true, applied: true, result: result ?? null };
+  }
+
+  async relaunch(opts) {
+    const fn = this.session?.relaunch || this.session?.reloadActivity || this.session?.restart;
+    if (typeof fn !== 'function') return { supported: false };
+    const arg = opts?.mode && fn === this.session.reloadActivity ? opts.mode : opts || undefined;
+    const result = await fn.call(this.session, arg);
+    return { supported: true, result: result ?? null };
+  }
+
+  async openIntent(intent) {
+    const fn = this.session?.openIntent || this.session?.startIntent;
+    if (typeof fn !== 'function') return { supported: false };
+    const result = await fn.call(this.session, intent || {});
+    return { supported: true, result: result ?? null };
+  }
+
+  async openURL(url) {
+    const fn = this.session?.openURL || this.session?.openIntent;
+    if (typeof fn !== 'function') return { supported: false };
+    const result = await fn.call(
+      this.session,
+      fn === this.session.openIntent ? { action: 'android.intent.action.VIEW', data: url } : url
+    );
+    return { supported: true, result: result ?? null };
+  }
+
+  async memoryWarning() {
+    if (typeof this.session?.memoryWarning !== 'function') return { supported: false };
+    const result = await this.session.memoryWarning();
+    return { supported: true, result: result ?? null };
+  }
+
+  async getLayoutBounds(opts) {
+    const fn = this.session?.getLayoutBounds || this.session?.layoutBounds;
+    if (typeof fn !== 'function') return null;
+    return await fn.call(this.session, opts || {});
+  }
+
+  async getViewTree(opts) {
+    const fn = this.session?.getViewTree || this.session?.viewTree || this.session?.inspectCompose;
+    if (typeof fn !== 'function') return null;
+    return await fn.call(this.session, opts || {});
+  }
+
+  async getDiagnostics() {
+    const fn = this.session?.getDiagnostics || this.session?.diagnostic;
+    if (typeof fn !== 'function') return null;
+    return await fn.call(this.session);
+  }
+
+  async getNetworkLog() {
+    const fn = this.session?.getNetworkLog || this.session?.networkLog;
+    if (typeof fn !== 'function') return null;
+    return await fn.call(this.session);
+  }
+
+  async setNetworkRules(rules = {}) {
+    if (typeof this.session?.setNetworkRules === 'function') {
+      const result = await this.session.setNetworkRules(rules);
+      return { supported: true, result: result ?? null };
+    }
+    const applied = {};
+    if (rules.mock && typeof this.session?.setMock === 'function') applied.mock = await this.session.setMock(rules.mock);
+    if (rules.removeMockId && typeof this.session?.removeMock === 'function') applied.removedMock = await this.session.removeMock(rules.removeMockId);
+    if (rules.block && typeof this.session?.setBlock === 'function') applied.block = await this.session.setBlock(rules.block);
+    if (rules.removeBlockId && typeof this.session?.removeBlock === 'function') applied.removedBlock = await this.session.removeBlock(rules.removeBlockId);
+    if (Array.isArray(rules.hostRedirects || rules.hostMap) && typeof this.session?.setHostRedirects === 'function') {
+      applied.hostRedirects = await this.session.setHostRedirects(rules.hostRedirects || rules.hostMap);
+    }
+    if (rules.har && typeof this.session?.setHarReplay === 'function') applied.har = await this.session.setHarReplay(rules.har);
+    if (Object.keys(applied).length === 0 && typeof (this.session?.setDevice || this.session?.configure) === 'function') {
+      const fn = this.session.setDevice || this.session.configure;
+      applied.device = await fn.call(this.session, { network: rules });
+    }
+    return { supported: Object.keys(applied).length > 0, applied };
+  }
+
+  async pluginQuery(query, args) {
+    if (typeof this.session?.pluginQuery !== 'function') return { supported: false };
+    const result = await this.session.pluginQuery(query, args ?? {});
+    return { supported: true, result: result ?? null };
+  }
+
   async getStats() {
-    return typeof this.session.getStats === 'function' ? await Promise.resolve(this.session.getStats()) : {};
+    return typeof this.session?.getStats === 'function' ? await Promise.resolve(this.session.getStats()) : {};
   }
 
   async stop() {
@@ -226,7 +481,7 @@ class InProcessSessionBackend {
 }
 
 export class ManagedSession {
-  constructor({ id, platform, backend, workerIsolated, fileName, width, height, scale }) {
+  constructor({ id, platform, backend, workerIsolated, fileName, width, height, scale, config = {} }) {
     this.id = id;
     this.platform = platform;
     this.backend = backend;
@@ -235,12 +490,15 @@ export class ManagedSession {
     this.width = width;
     this.height = height;
     this.scale = scale;
+    this.config = { ...config };
 
     this.appName = fileName || `${platform}-app`;
     this.packageId = '';
     this.engineMode = 'native';
     this.bootMs = 0;
     this.state = 'booting';
+    this.exitInfo = null;
+    this.lastError = null;
     this.createdAt = Date.now();
     this.lastActivityAt = Date.now();
 
@@ -254,78 +512,145 @@ export class ManagedSession {
     this._renderTimes = [];
     this._fpsWindow = [];
     this._logs = [];
+    this._networkLog = [];
+    this._latestDiagnostics = null;
     this._clients = new Map(); // WebSocketConnection -> { compress: true }
     this._pullInFlight = false;
+    this._statsInFlight = false;
+    this._broadcastGen = 0;
+    this._opChain = Promise.resolve();
     this._burstUntil = 0;
     this._pumpTimer = null;
     this._statsTimer = null;
     this._stopped = false;
   }
 
+  _enqueueOp(fn) {
+    const p = this._opChain.then(fn, fn);
+    this._opChain = p.catch(() => {});
+    return p;
+  }
+
   pushLog(entry) {
     const log =
       typeof entry === 'string'
-        ? { level: 'info', source: this.platform, message: entry, timestampMs: Date.now() }
+        ? { platform: this.platform, level: 'info', source: this.platform, message: entry, timestampMs: Date.now() }
         : {
+            platform: entry?.platform || this.platform,
             level: entry?.level || 'info',
-            source: entry?.source || this.platform,
+            source: entry?.source || entry?.platform || this.platform,
             message: entry?.message ?? String(entry),
             timestampMs: entry?.timestampMs || Date.now(),
+            ...(entry?.tag ? { tag: String(entry.tag) } : {}),
+            ...(entry?.stream ? { stream: String(entry.stream) } : {}),
+            ...(entry?.subsystem ? { subsystem: String(entry.subsystem) } : {}),
+            ...(entry?.category ? { category: String(entry.category) } : {}),
           };
 
     this._logs.push(log);
-    if (this._logs.length > 200) this._logs.shift();
+    if (this._logs.length > 500) this._logs.shift();
 
     for (const ws of this._clients.keys()) {
-      ws.sendJson({ type: 'log', ...log });
+      ws.sendJson({ type: 'log', ...log }, { droppable: true });
+    }
+  }
+
+  pushNetwork(entry) {
+    if (!entry || typeof entry !== 'object') return;
+    const item = { platform: this.platform, timestampMs: Date.now(), ...entry };
+    this._networkLog.push(item);
+    if (this._networkLog.length > 1000) this._networkLog.shift();
+    for (const ws of this._clients.keys()) {
+      ws.sendJson({ type: 'network', entry: item }, { droppable: true });
+    }
+  }
+
+  pushDiagnostics(diagnostics) {
+    this._latestDiagnostics = diagnostics;
+    for (const ws of this._clients.keys()) {
+      ws.sendJson({ type: 'diagnostics', diagnostics }, { droppable: true });
     }
   }
 
   pushState(state) {
     const stateStr = typeof state === 'string' ? state : state?.state || 'running';
     this.state = stateStr;
-    const payload = typeof state === 'object' && state !== null ? { type: 'state', ...state } : { type: 'state', state: stateStr };
+    if (typeof state === 'object' && state !== null) {
+      if (state.appName) this.appName = state.appName;
+      if (state.packageId) this.packageId = state.packageId;
+      if (state.exit) this.exitInfo = state.exit;
+      if (state.error) this.lastError = state.error;
+    }
+    if (stateStr === 'crashed' || stateStr === 'stopped' || stateStr === 'exited') {
+      this._stopTimers();
+    }
+    const payload =
+      typeof state === 'object' && state !== null
+        ? { type: 'state', ...state, session: this.toSummary() }
+        : { type: 'state', state: stateStr, session: this.toSummary() };
     for (const ws of this._clients.keys()) {
       ws.sendJson(payload);
     }
   }
 
+  handleCrash(info = {}) {
+    if (this._stopped) return;
+    this.state = 'crashed';
+    this.lastError = info?.message || 'Session crashed';
+    this.exitInfo = info;
+    this._stopTimers();
+    this.pushLog({ level: 'error', tag: 'Runtime', message: this.lastError });
+    for (const ws of this._clients.keys()) {
+      ws.sendJson({
+        type: 'state',
+        state: 'crashed',
+        error: this.lastError,
+        code: info?.code || 'crashed',
+        exit: info,
+        session: this.toSummary(),
+      });
+    }
+  }
+
   ingestFrame(rawFrame, { forceBroadcast = false } = {}) {
     if (!rawFrame || this._stopped) return null;
-    const normalized = normalizeFrameData(rawFrame, ++this._seqCounter);
+    const normalized = normalizeFrameData(rawFrame, this._seqCounter);
     if (!normalized) return null;
 
     if (!normalized.width) normalized.width = this.width;
     if (!normalized.height) normalized.height = this.height;
-    if (normalized.seq <= 0) normalized.seq = ++this._seqCounter;
-    else this._seqCounter = Math.max(this._seqCounter, normalized.seq);
 
     const sig = fastFrameSignature(normalized.data, normalized.format);
-    const changed = sig !== this._latestSignature;
+    const isFirst = this.latestFrame === null;
+    const changed = isFirst || sig !== this._latestSignature;
 
-    this.latestFrame = normalized;
-    this._latestSignature = sig;
-    this._frameCount++;
-    this.lastActivityAt = Date.now();
+    if (changed) {
+      normalized.seq = ++this._seqCounter;
+      this.latestFrame = normalized;
+      this._latestSignature = sig;
+      this._frameCount++;
+      this.lastActivityAt = Date.now();
 
-    if (normalized.renderMs >= 0) {
-      this._renderTimes.push(normalized.renderMs);
-      if (this._renderTimes.length > 60) this._renderTimes.shift();
+      if (normalized.renderMs >= 0) {
+        this._renderTimes.push(normalized.renderMs);
+        if (this._renderTimes.length > 60) this._renderTimes.shift();
+      }
+
+      const now = Date.now();
+      this._fpsWindow.push(now);
+      while (this._fpsWindow.length > 0 && now - this._fpsWindow[0] > 1000) {
+        this._fpsWindow.shift();
+      }
     }
 
-    const now = Date.now();
-    this._fpsWindow.push(now);
-    while (this._fpsWindow.length > 0 && now - this._fpsWindow[0] > 1000) {
-      this._fpsWindow.shift();
+    const frameToReturn = this.latestFrame || normalized;
+    if ((changed || forceBroadcast) && this._clients.size > 0 && frameToReturn) {
+      this._broadcastFrameAsync(frameToReturn);
     }
-
-    if ((changed || forceBroadcast) && this._clients.size > 0) {
-      this._broadcastFrame(normalized);
-    }
-    return normalized;
+    return frameToReturn;
   }
 
-  _encodeFrameForClient(frame, compress) {
+  _encodeFrameSync(frame, compress) {
     let formatCode = FORMAT_STRING_TO_CODE[frame.format] ?? FRAME_FORMAT.RGBA;
     let payload = frame.data;
 
@@ -349,25 +674,70 @@ export class ManagedSession {
     };
   }
 
-  _broadcastFrame(frame) {
-    let cachedCompressed = null;
-    let cachedRaw = null;
+  async _encodeFrameAsync(frame, compress) {
+    let formatCode = FORMAT_STRING_TO_CODE[frame.format] ?? FRAME_FORMAT.RGBA;
+    let payload = frame.data;
 
-    for (const [ws, cfg] of this._clients.entries()) {
-      if (ws.closed) continue;
-      let encoded;
-      if (cfg.compress) {
-        if (!cachedCompressed) cachedCompressed = this._encodeFrameForClient(frame, true);
-        encoded = cachedCompressed;
-      } else {
-        if (!cachedRaw) cachedRaw = this._encodeFrameForClient(frame, false);
-        encoded = cachedRaw;
-      }
-      if (ws.sendBinary(encoded.packet, { droppable: true })) {
-        this._sentFrames++;
-        this._bytesSent += encoded.packet.length;
-      }
+    if (formatCode === FRAME_FORMAT.RGBA && compress) {
+      const res = await maybeCompressRgbaForWireAsync(frame.data, { enableCompression: true });
+      formatCode = res.formatCode;
+      payload = res.payload;
+      this._lastCompressionRatio = res.ratio;
     }
+
+    return {
+      formatCode,
+      packet: encodeMblfFrame({
+        seq: frame.seq,
+        width: frame.width,
+        height: frame.height,
+        format: formatCode,
+        flags: 0,
+        payload,
+      }),
+    };
+  }
+
+  _broadcastFrameAsync(frame) {
+    const gen = ++this._broadcastGen;
+    const needCompressed = [...this._clients.values()].some((cfg) => cfg.compress);
+    const needRaw = [...this._clients.values()].some((cfg) => !cfg.compress);
+    if (!needCompressed && !needRaw) return;
+
+    Promise.all([
+      needCompressed ? this._encodeFrameAsync(frame, true) : null,
+      needRaw ? this._encodeFrameAsync(frame, false) : null,
+    ])
+      .then(([encodedCompressed, encodedRaw]) => {
+        // Drop stale frames if a newer frame superseded this one while compressing
+        if (this._stopped || gen !== this._broadcastGen || this._clients.size === 0) return;
+
+        for (const [ws, cfg] of this._clients.entries()) {
+          if (ws.closed) continue;
+          const encoded = cfg.compress ? encodedCompressed : encodedRaw;
+          if (!encoded) continue;
+          if (ws.sendBinary(encoded.packet, { droppable: true })) {
+            this._sentFrames++;
+            this._bytesSent += encoded.packet.length;
+            ws.sendJson(
+              {
+                type: 'frame-meta',
+                seq: frame.seq,
+                width: frame.width,
+                height: frame.height,
+                format: frame.format,
+                wireBytes: encoded.packet.length,
+                renderMs: frame.renderMs,
+                timestampMs: frame.timestampMs,
+              },
+              { droppable: true }
+            );
+          }
+        }
+      })
+      .catch(() => {
+        // ignore transient encode errors
+      });
   }
 
   attachClient(ws, { compress = true } = {}) {
@@ -377,17 +747,26 @@ export class ManagedSession {
     ws.sendJson({
       type: 'state',
       state: this.state,
+      ...(this.exitInfo ? { exit: this.exitInfo } : {}),
+      ...(this.lastError ? { error: this.lastError } : {}),
       session: this.toSummary(),
     });
 
-    // Replay recent logs
-    for (const log of this._logs.slice(-40)) {
-      ws.sendJson({ type: 'log', ...log });
+    // Replay recent logs (preserving tag/platform/subsystem/category)
+    for (const log of this._logs.slice(-60)) {
+      ws.sendJson({ type: 'log', ...log }, { droppable: true });
     }
+
+    // Immediately push initial stats so HUD memory/metrics populate without waiting 1s
+    this.getStats()
+      .then((stats) => {
+        if (!ws.closed) ws.sendJson({ type: 'stats', ...stats }, { droppable: true });
+      })
+      .catch(() => {});
 
     // Immediately deliver latest frame so screen appears instantaneously
     if (this.latestFrame) {
-      const { packet } = this._encodeFrameForClient(this.latestFrame, compress);
+      const { packet } = this._encodeFrameSync(this.latestFrame, compress);
       ws.sendBinary(packet, { droppable: false });
       ws.sendJson({
         type: 'frame-meta',
@@ -395,13 +774,15 @@ export class ManagedSession {
         width: this.latestFrame.width,
         height: this.latestFrame.height,
         format: this.latestFrame.format,
+        wireBytes: packet.length,
         renderMs: this.latestFrame.renderMs,
+        timestampMs: this.latestFrame.timestampMs,
       });
-    } else {
+    } else if (this.state === 'running') {
       this.pullFrame({ forceBroadcast: true }).catch(() => {});
     }
 
-    ws.on('message', async (data, isBinary) => {
+    ws.on('message', (data, isBinary) => {
       if (isBinary) return;
       this.lastActivityAt = Date.now();
       let msg;
@@ -414,20 +795,11 @@ export class ManagedSession {
 
       if (!msg || typeof msg !== 'object') return;
 
-      if (msg.type === 'requestFrame') {
-        try {
-          const frame = await this.pullFrame({ forceBroadcast: false });
-          if (frame && !ws.closed) {
-            const cfg = this._clients.get(ws) || { compress: true };
-            const { packet } = this._encodeFrameForClient(frame, cfg.compress);
-            ws.sendBinary(packet, { droppable: false });
-          }
-        } catch (err) {
-          ws.sendJson({ type: 'error', message: err?.message || String(err) });
-        }
+      // Fast-path non-queued commands
+      if (msg.type === 'ping') {
+        ws.sendJson({ type: 'pong', ts: msg.ts ?? Date.now() });
         return;
       }
-
       if (msg.type === 'setConfig') {
         const cfg = this._clients.get(ws);
         if (cfg && typeof msg.compress === 'boolean') {
@@ -436,41 +808,136 @@ export class ManagedSession {
         return;
       }
 
-      if (msg.type === 'ping') {
-        ws.sendJson({ type: 'pong', ts: msg.ts ?? Date.now() });
-        return;
-      }
-
-      // Forward interactive input event to engine
-      try {
-        await this.sendInput(msg);
-      } catch (err) {
-        ws.sendJson({ type: 'error', message: err?.message || String(err) });
-      }
+      // Serialize all interactive/control commands per session to prevent pointer/input race conditions
+      this._enqueueOp(async () => {
+        if (ws.closed) return;
+        try {
+          await this._handleClientCommand(ws, msg);
+        } catch (err) {
+          if (!ws.closed) {
+            ws.sendJson({
+              type: 'error',
+              code: err?.code || 'command-failed',
+              message: err?.message || String(err),
+              ...(msg.requestId !== undefined ? { requestId: msg.requestId } : {}),
+            });
+          }
+        }
+      });
     });
 
     ws.on('error', () => {
       this._clients.delete(ws);
-      if (this._clients.size === 0) {
-        this._stopTimers();
-      }
+      if (this._clients.size === 0) this._stopTimers();
     });
 
     ws.on('close', () => {
       this._clients.delete(ws);
-      if (this._clients.size === 0) {
-        this._stopTimers();
-      }
+      if (this._clients.size === 0) this._stopTimers();
     });
 
-    this._ensureTimers();
+    if (this.state === 'running') {
+      this._ensureTimers();
+    }
+  }
+
+  async _handleClientCommand(ws, msg) {
+    const reqTag = msg.requestId !== undefined ? { requestId: msg.requestId } : {};
+
+    switch (msg.type) {
+      case 'requestFrame': {
+        const frame = await this.pullFrame({ forceBroadcast: false });
+        if (frame && !ws.closed) {
+          const cfg = this._clients.get(ws) || { compress: true };
+          const { packet } = await this._encodeFrameAsync(frame, cfg.compress);
+          ws.sendBinary(packet, { droppable: false });
+          ws.sendJson({
+            type: 'frame-meta',
+            seq: frame.seq,
+            width: frame.width,
+            height: frame.height,
+            format: frame.format,
+            wireBytes: packet.length,
+            renderMs: frame.renderMs,
+            timestampMs: frame.timestampMs,
+          });
+        }
+        return;
+      }
+
+      case 'setDevice':
+      case 'configure': {
+        const patch = msg.patch || msg.config || msg.device || msg;
+        const res = await this.setDevice(patch);
+        if (!ws.closed) ws.sendJson({ type: 'deviceConfig', ...reqTag, config: this.config, ...res });
+        return;
+      }
+
+      case 'relaunch': {
+        const res = await this.relaunch(msg.config || msg);
+        if (!ws.closed) ws.sendJson({ type: 'state', state: this.state, ...reqTag, relaunched: true, result: res, session: this.toSummary() });
+        return;
+      }
+
+      case 'openIntent': {
+        const res = await this.openIntent(msg.intent || msg);
+        if (!ws.closed) ws.sendJson({ type: 'intentResult', ...reqTag, ...res });
+        return;
+      }
+
+      case 'openURL': {
+        const res = await this.openURL(msg.url);
+        if (!ws.closed) ws.sendJson({ type: 'openURLResult', ...reqTag, ...res });
+        return;
+      }
+
+      case 'memoryWarning': {
+        const res = await this.memoryWarning();
+        if (!ws.closed) ws.sendJson({ type: 'memoryWarningResult', ...reqTag, ...res });
+        return;
+      }
+
+      case 'getLayoutBounds': {
+        const bounds = await this.getLayoutBounds(msg);
+        if (!ws.closed) ws.sendJson({ type: 'layoutBounds', ...reqTag, ...(bounds || { screen: { width: this.width, height: this.height }, elements: [] }) });
+        return;
+      }
+
+      case 'getViewTree': {
+        const tree = await this.getViewTree(msg);
+        if (!ws.closed) ws.sendJson({ type: 'viewTree', ...reqTag, tree });
+        return;
+      }
+
+      case 'getDiagnostics': {
+        const diagnostics = await this.getDiagnostics();
+        if (!ws.closed) ws.sendJson({ type: 'diagnostics', ...reqTag, diagnostics });
+        return;
+      }
+
+      case 'getNetworkLog': {
+        const network = await this.getNetworkLog();
+        if (!ws.closed) ws.sendJson({ type: 'networkLog', ...reqTag, ...network });
+        return;
+      }
+
+      case 'setNetworkRules': {
+        const res = await this.setNetworkRules(msg.rules || msg);
+        if (!ws.closed) ws.sendJson({ type: 'networkRulesResult', ...reqTag, ...res });
+        return;
+      }
+
+      default: {
+        await this.sendInput(msg);
+      }
+    }
   }
 
   _ensureTimers() {
-    if (this._stopped) return;
+    if (this._stopped || this.state !== 'running') return;
     if (!this._pumpTimer) {
       const tick = async () => {
-        if (this._stopped || this._clients.size === 0) {
+        if (this._stopped || this.state !== 'running' || this._clients.size === 0) {
           this._pumpTimer = null;
           return;
         }
@@ -479,7 +946,7 @@ export class ManagedSession {
         } catch {
           // ignore transient pull errors
         }
-        if (!this._stopped && this._clients.size > 0) {
+        if (!this._stopped && this.state === 'running' && this._clients.size > 0) {
           const inBurst = Date.now() < this._burstUntil;
           this._pumpTimer = setTimeout(tick, inBurst ? 33 : 220);
           if (this._pumpTimer.unref) this._pumpTimer.unref();
@@ -491,10 +958,17 @@ export class ManagedSession {
 
     if (!this._statsTimer) {
       this._statsTimer = setInterval(async () => {
-        if (this._stopped || this._clients.size === 0) return;
-        const stats = await this.getStats();
-        for (const ws of this._clients.keys()) {
-          ws.sendJson({ type: 'stats', ...stats });
+        if (this._stopped || this._clients.size === 0 || this._statsInFlight) return;
+        this._statsInFlight = true;
+        try {
+          const stats = await this.getStats();
+          for (const ws of this._clients.keys()) {
+            ws.sendJson({ type: 'stats', ...stats }, { droppable: true });
+          }
+        } catch {
+          // ignore
+        } finally {
+          this._statsInFlight = false;
         }
       }, 1000);
       if (this._statsTimer.unref) this._statsTimer.unref();
@@ -512,13 +986,31 @@ export class ManagedSession {
     }
   }
 
-  async pullFrame({ forceBroadcast = false } = {}) {
-    if (this._stopped) return this.latestFrame;
+  async pullFrame({ forceBroadcast = false, force = false, ...frameOpts } = {}) {
+    if (this._stopped || this.state === 'crashed') return this.latestFrame;
+    const isCustomShot =
+      Boolean(frameOpts.format && frameOpts.format !== 'rgba') ||
+      Boolean(frameOpts.crop || frameOpts.rect || frameOpts.elementKey || frameOpts.text || frameOpts.maxWidth || frameOpts.scale);
+
+    if (this.state === 'exited' && this.latestFrame && !isCustomShot) {
+      return this.latestFrame;
+    }
+
+    if (isCustomShot) {
+      const t0 = performance.now();
+      const frame = await this.backend.getFrame({ force, ...frameOpts });
+      const elapsed = Number((performance.now() - t0).toFixed(2));
+      if (!frame) return null;
+      const norm = normalizeFrameData(frame, this._seqCounter);
+      if (norm && (norm.renderMs === undefined || norm.renderMs === null)) norm.renderMs = elapsed;
+      return norm;
+    }
+
     if (this._pullInFlight) return this.latestFrame;
     this._pullInFlight = true;
     const t0 = performance.now();
     try {
-      const frame = await this.backend.getFrame();
+      const frame = await this.backend.getFrame({ force });
       const elapsed = Number((performance.now() - t0).toFixed(2));
       if (frame) {
         if (frame.renderMs === undefined || frame.renderMs === null) {
@@ -533,22 +1025,167 @@ export class ManagedSession {
   }
 
   async sendInput(event) {
-    if (this._stopped) throw new Error('Session stopped');
+    if (this._stopped) throw new RuntimeError(409, 'session-stopped', 'Session stopped');
+    if (this.state === 'crashed') throw new RuntimeError(409, 'session-crashed', this.lastError || 'Session crashed');
+    if (this.state === 'exited') return { ok: false, state: 'exited' };
     this.lastActivityAt = Date.now();
     this._burstUntil = Date.now() + 1200;
+
+    const seqBefore = this._seqCounter;
     const result = await this.backend.sendInput(event);
-    // Grab updated frame right away so taps/clicks feel instant
-    try {
-      await this.pullFrame({ forceBroadcast: false });
-    } catch {
-      // ignore if frame arrives async
+
+    // Avoid forcing blocking getFrame() RPCs on high-frequency pointermove / pointerdown;
+    // for discrete actions (tap, pointerup, scroll, key, text, back, home), pull only if adapter didn't already push a new frame.
+    const evType = String(event?.type || '').toLowerCase();
+    const isHighFreq = evType === 'pointermove' || evType === 'pointerdown';
+    if (!isHighFreq && this._seqCounter === seqBefore) {
+      try {
+        await this.pullFrame({ forceBroadcast: false });
+      } catch {
+        // ignore if frame arrives async
+      }
     }
     return result;
   }
 
+  getConfig() {
+    return { ...this.config, width: this.width, height: this.height, scale: this.scale };
+  }
+
+  async setDevice(patch = {}) {
+    if (this._stopped) throw new RuntimeError(409, 'session-stopped', 'Session stopped');
+    this.lastActivityAt = Date.now();
+    const clean = { ...patch };
+    delete clean.type;
+    delete clean.requestId;
+    this.config = { ...this.config, ...clean };
+    if (Number.isFinite(Number(clean.width)) && Number(clean.width) >= 120) this.width = Math.round(Number(clean.width));
+    if (Number.isFinite(Number(clean.height)) && Number(clean.height) >= 120) this.height = Math.round(Number(clean.height));
+    if (Number.isFinite(Number(clean.scale)) && Number(clean.scale) > 0) this.scale = Number(clean.scale);
+    const res = await this.backend.setDevice(clean);
+    this._burstUntil = Date.now() + 1200;
+    try {
+      await this.pullFrame({ forceBroadcast: true });
+    } catch {
+      // ignore
+    }
+    return res;
+  }
+
+  async relaunch(opts = {}) {
+    if (this._stopped) throw new RuntimeError(409, 'session-stopped', 'Session stopped');
+    this.lastActivityAt = Date.now();
+    const res = await this.backend.relaunch(opts);
+    this.state = 'running';
+    this._burstUntil = Date.now() + 1500;
+    try {
+      await this.pullFrame({ forceBroadcast: true });
+    } catch {
+      // ignore
+    }
+    return res;
+  }
+
+  async openIntent(intent = {}) {
+    if (this._stopped) throw new RuntimeError(409, 'session-stopped', 'Session stopped');
+    this.lastActivityAt = Date.now();
+    const res = await this.backend.openIntent(intent);
+    this._burstUntil = Date.now() + 1200;
+    try {
+      await this.pullFrame({ forceBroadcast: false });
+    } catch {
+      // ignore
+    }
+    return res;
+  }
+
+  async openURL(url) {
+    if (this._stopped) throw new RuntimeError(409, 'session-stopped', 'Session stopped');
+    this.lastActivityAt = Date.now();
+    const res = await this.backend.openURL(url);
+    this._burstUntil = Date.now() + 1200;
+    try {
+      await this.pullFrame({ forceBroadcast: false });
+    } catch {
+      // ignore
+    }
+    return res;
+  }
+
+  async memoryWarning() {
+    if (this._stopped) throw new RuntimeError(409, 'session-stopped', 'Session stopped');
+    this.lastActivityAt = Date.now();
+    return await this.backend.memoryWarning();
+  }
+
+  async getLayoutBounds(opts = {}) {
+    if (this._stopped) throw new RuntimeError(409, 'session-stopped', 'Session stopped');
+    const raw = await this.backend.getLayoutBounds(opts);
+    if (!raw) return { screen: { width: this.width, height: this.height, unit: 'points' }, elements: [] };
+    if (Array.isArray(raw)) {
+      return { screen: { width: this.width, height: this.height, unit: 'points' }, elements: raw };
+    }
+    return {
+      screen: raw.screen || { width: this.width, height: this.height, unit: 'points' },
+      elements: Array.isArray(raw.elements) ? raw.elements : [],
+      ...(raw.activity ? { activity: raw.activity } : {}),
+      ...(raw.frames !== undefined ? { frames: raw.frames } : {}),
+    };
+  }
+
+  async getViewTree(opts = {}) {
+    if (this._stopped) throw new RuntimeError(409, 'session-stopped', 'Session stopped');
+    return await this.backend.getViewTree(opts);
+  }
+
+  async getDiagnostics() {
+    if (this._stopped) throw new RuntimeError(409, 'session-stopped', 'Session stopped');
+    const live = await this.backend.getDiagnostics();
+    if (live) {
+      this._latestDiagnostics = live;
+      return live;
+    }
+    if (this._latestDiagnostics) return this._latestDiagnostics;
+    return {
+      session: this.toSummary(),
+      stats: await this.getStats(),
+      recentLogs: this._logs.slice(-50),
+      lastError: this.lastError,
+      exit: this.exitInfo,
+    };
+  }
+
+  async getNetworkLog() {
+    if (!this._stopped) {
+      try {
+        const live = await this.backend.getNetworkLog();
+        if (live && Array.isArray(live.requests)) {
+          return { requests: live.requests, total: live.total ?? live.requests.length };
+        }
+        if (Array.isArray(live)) {
+          return { requests: live, total: live.length };
+        }
+      } catch {
+        // fallback to streamed ring buffer
+      }
+    }
+    return { requests: [...this._networkLog], total: this._networkLog.length };
+  }
+
+  async setNetworkRules(rules = {}) {
+    if (this._stopped) throw new RuntimeError(409, 'session-stopped', 'Session stopped');
+    this.lastActivityAt = Date.now();
+    return await this.backend.setNetworkRules(rules);
+  }
+
+  async pluginQuery(query, args = {}) {
+    if (this._stopped) throw new RuntimeError(409, 'session-stopped', 'Session stopped');
+    return await this.backend.pluginQuery(query, args);
+  }
+
   async getStats() {
     let adapterStats = {};
-    if (!this._stopped) {
+    if (!this._stopped && this.state === 'running') {
       try {
         adapterStats = (await this.backend.getStats()) || {};
       } catch {
@@ -564,8 +1201,12 @@ export class ManagedSession {
     const sorted = [...this._renderTimes].sort((a, b) => a - b);
     const avgFrameMs =
       sorted.length > 0 ? Number((sorted.reduce((a, b) => a + b, 0) / sorted.length).toFixed(2)) : 0;
-    const p95FrameMs = sorted.length > 0 ? Number(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))].toFixed(2)) : 0;
-    const lastFrameMs = this._renderTimes.length > 0 ? Number(this._renderTimes[this._renderTimes.length - 1].toFixed(2)) : 0;
+    const p95FrameMs =
+      sorted.length > 0
+        ? Number(sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))].toFixed(2))
+        : 0;
+    const lastFrameMs =
+      this._renderTimes.length > 0 ? Number(this._renderTimes[this._renderTimes.length - 1].toFixed(2)) : 0;
 
     let droppedFrames = 0;
     for (const ws of this._clients.keys()) {
@@ -580,18 +1221,19 @@ export class ManagedSession {
       engineMode: adapterStats.engineMode || this.engineMode,
       workerIsolated: this.workerIsolated,
       bootMs: Number(this.bootMs.toFixed(2)),
-      frameCount: Math.max(this._frameCount, Number(adapterStats.frameCount || 0)),
+      frameCount: this._frameCount,
       sentFrames: this._sentFrames,
       droppedFrames,
       lastFrameMs: adapterStats.lastFrameMs ?? lastFrameMs,
       avgFrameMs,
       p95FrameMs,
-      fps: adapterStats.fps ?? this._fpsWindow.length,
+      fps: this._fpsWindow.length,
       bytesSent: this._bytesSent,
       compressionRatio: this._lastCompressionRatio,
       memBytes: adapterStats.memBytes || adapterStats.workerRssBytes || process.memoryUsage().rss,
       clients: this._clients.size,
       state: this.state,
+      ...(this.exitInfo ? { exit: this.exitInfo } : {}),
     };
   }
 
@@ -610,6 +1252,8 @@ export class ManagedSession {
       engineMode: this.engineMode,
       workerIsolated: this.workerIsolated,
       state: this.state,
+      ...(this.exitInfo ? { exit: this.exitInfo } : {}),
+      ...(this.lastError ? { error: this.lastError } : {}),
       clients: this._clients.size,
       wsUrl: `/ws/session/${this.id}`,
       frameUrl: `/api/sessions/${this.id}/frame`,
@@ -620,10 +1264,12 @@ export class ManagedSession {
   async stop() {
     if (this._stopped) return;
     this._stopped = true;
-    this.state = 'stopped';
+    if (this.state !== 'crashed' && this.state !== 'exited') {
+      this.state = 'stopped';
+    }
     this._stopTimers();
     for (const ws of this._clients.keys()) {
-      ws.sendJson({ type: 'state', state: 'stopped' });
+      ws.sendJson({ type: 'state', state: this.state });
       ws.close(1000, 'Session closed');
     }
     this._clients.clear();
@@ -632,11 +1278,47 @@ export class ManagedSession {
 }
 
 export class SessionManager {
-  constructor(registry, { useWorkers = true, maxSessions = 16 } = {}) {
+  constructor(
+    registry,
+    {
+      useWorkers = true,
+      maxSessions = 16,
+      idleTimeoutMs = Number(process.env.MBL_IDLE_TIMEOUT_S || 900) * 1000,
+      maxSessionMs = Number(process.env.MBL_SESSION_MAX_S || 7200) * 1000,
+      startTimeoutMs = 120000,
+      appDataDir = null,
+      cacheDir = null,
+    } = {}
+  ) {
     this.registry = registry;
     this.useWorkers = useWorkers && process.env.MBL_NO_WORKERS !== '1';
     this.maxSessions = maxSessions;
+    this.idleTimeoutMs = Math.max(0, Number(idleTimeoutMs) || 0);
+    this.maxSessionMs = Math.max(0, Number(maxSessionMs) || 0);
+    this.startTimeoutMs = startTimeoutMs;
+    this.appDataDir = appDataDir;
+    this.cacheDir = cacheDir;
     this.sessions = new Map();
+
+    // Idle & max-age sweeper prevents leaked sessions from exhausting RAM
+    this._sweeper = setInterval(() => this._sweepSessions(), 10000);
+    if (this._sweeper.unref) this._sweeper.unref();
+  }
+
+  _sweepSessions() {
+    if (this.sessions.size === 0) return;
+    const now = Date.now();
+    for (const [id, session] of this.sessions.entries()) {
+      if (session._clients.size > 0) {
+        session.lastActivityAt = now;
+        continue;
+      }
+      const idleExceeded = this.idleTimeoutMs > 0 && now - session.lastActivityAt > this.idleTimeoutMs;
+      const ageExceeded = this.maxSessionMs > 0 && now - session.createdAt > this.maxSessionMs;
+      if (idleExceeded || ageExceeded) {
+        this.delete(id).catch(() => {});
+      }
+    }
   }
 
   async createSession({
@@ -650,9 +1332,14 @@ export class SessionManager {
     scale = 2,
     headless = true,
     useWorker,
+    config = {},
+    device,
+    appDataDir,
+    cacheDir,
+    ...extraOpts
   }) {
     if (this.sessions.size >= this.maxSessions) {
-      throw new Error(`Maximum concurrent session limit (${this.maxSessions}) reached`);
+      throw new RuntimeError(503, 'at-capacity', `Maximum concurrent session limit (${this.maxSessions}) reached`);
     }
 
     let resolvedPath = inputPath;
@@ -661,9 +1348,9 @@ export class SessionManager {
     let resolvedPlatform = platformHint;
 
     if (demoId) {
-      const demo = this.registry.findDemo(demoId);
+      const demo = this.registry.findDemo(demoId, platformHint);
       if (!demo) {
-        throw new Error(`Demo "${demoId}" not found`);
+        throw new RuntimeError(404, 'demo-not-found', `Demo "${demoId}" not found`);
       }
       resolvedPath = demo.path;
       resolvedName = demo.fileName;
@@ -671,11 +1358,11 @@ export class SessionManager {
     }
 
     if (!resolvedPath && (!resolvedBytes || resolvedBytes.length === 0)) {
-      throw new Error('Either demoId, inputPath, or app binary bytes must be provided');
+      throw new RuntimeError(400, 'missing-app', 'Either demoId, inputPath, or app binary bytes must be provided');
     }
 
     if (resolvedPath && !fs.existsSync(resolvedPath)) {
-      throw new Error(`App path does not exist: ${resolvedPath}`);
+      throw new RuntimeError(404, 'app-not-found', `App path does not exist: ${resolvedPath}`);
     }
 
     if (!resolvedName && resolvedPath) {
@@ -690,7 +1377,11 @@ export class SessionManager {
     });
 
     if (!resolvedPlatform) {
-      throw new Error(`Could not auto-detect platform (Android .apk or iOS .ipa/.app) for "${resolvedName || 'upload'}"`);
+      throw new RuntimeError(
+        422,
+        'unknown-platform',
+        `Could not auto-detect platform (Android .apk/.aab or iOS .ipa/.app/Mach-O) for "${resolvedName || 'upload'}"`
+      );
     }
 
     // Re-check engine in case it landed after server startup
@@ -699,45 +1390,74 @@ export class SessionManager {
       engine = await this.registry.loadOne(resolvedPlatform, { forceReload: true });
     }
     if (!engine?.available) {
-      throw new Error(`Engine "${resolvedPlatform}" is not available: ${engine?.reason || 'missing adapter'}`);
+      throw new RuntimeError(503, 'engine-unavailable', `Engine "${resolvedPlatform}" is not available: ${engine?.reason || 'missing adapter'}`);
     }
+
+    const clampedWidth = Math.max(120, Math.min(2048, Math.round(Number(width) || 390)));
+    const clampedHeight = Math.max(120, Math.min(2048, Math.round(Number(height) || 844)));
+    const clampedScale = Math.max(0.5, Math.min(4, Number(scale) || 2));
+
+    const mergedConfig = {
+      ...(config && typeof config === 'object' ? config : {}),
+      ...(extraOpts && typeof extraOpts === 'object' ? extraOpts : {}),
+    };
+    const resolvedAppDataDir = appDataDir !== undefined ? appDataDir : this.appDataDir;
+    const resolvedCacheDir = cacheDir !== undefined ? cacheDir : this.cacheDir;
 
     const sessionId = `${resolvedPlatform.slice(0, 3)}-${crypto.randomBytes(5).toString('hex')}`;
     const opts = {
       inputPath: resolvedPath,
       bytes: resolvedBytes,
       fileName: resolvedName,
-      width: Number(width) || 390,
-      height: Number(height) || 844,
-      scale: Number(scale) || 2,
+      width: clampedWidth,
+      height: clampedHeight,
+      scale: clampedScale,
       headless,
+      config: mergedConfig,
+      device,
+      appDataDir: resolvedAppDataDir,
+      cacheDir: resolvedCacheDir,
     };
 
-    const wantWorker = useWorker !== undefined ? useWorker : this.useWorkers;
+    // Respect capabilities().selfIsolated (e.g. iOS already runs its VM inside vm-worker.mjs)
+    const adapterSelfIsolated = Boolean(engine.capabilities?.selfIsolated);
+    const wantOuterWorker =
+      useWorker !== undefined ? (useWorker && !adapterSelfIsolated) : (this.useWorkers && !adapterSelfIsolated);
+
     let managed = null;
+    const earlyLogs = [];
     const callbacks = {
       onFrame: (frame) => managed?.ingestFrame(frame),
-      onLog: (log) => managed?.pushLog(log),
+      onLog: (log) => {
+        if (managed) managed.pushLog(log);
+        else earlyLogs.push(log);
+      },
       onState: (state) => managed?.pushState(state),
+      onNetwork: (entry) => managed?.pushNetwork(entry),
+      onDiagnostics: (diag) => managed?.pushDiagnostics(diag),
+      onCrash: (info) => managed?.handleCrash(info),
     };
 
     let backend;
-    let workerIsolated = false;
+    let workerIsolated = adapterSelfIsolated;
     const tBootStart = performance.now();
 
-    if (wantWorker) {
+    if (wantOuterWorker) {
       try {
-        backend = new WorkerSessionBackend(engine.adapterPath, resolvedPlatform, opts, callbacks);
+        backend = new WorkerSessionBackend(engine.adapterPath, resolvedPlatform, opts, callbacks, {
+          startTimeoutMs: this.startTimeoutMs,
+        });
         await backend.init();
         workerIsolated = true;
       } catch (workerErr) {
         // Transparent fallback to in-process execution if worker init fails
         backend = new InProcessSessionBackend(engine.adapter, resolvedPlatform, opts, callbacks);
         await backend.init();
-        workerIsolated = false;
-        callbacks.onLog({
+        workerIsolated = adapterSelfIsolated;
+        earlyLogs.push({
           level: 'warn',
           source: 'runtime',
+          tag: 'Runtime',
           message: `Worker fallback to in-process: ${workerErr?.message || workerErr}`,
         });
       }
@@ -755,9 +1475,36 @@ export class SessionManager {
       width: opts.width,
       height: opts.height,
       scale: opts.scale,
+      config: mergedConfig,
     });
 
-    const { info, initialFrame } = await backend.start();
+    for (const log of earlyLogs) managed.pushLog(log);
+
+    let startResult;
+    try {
+      startResult = await backend.start();
+    } catch (startErr) {
+      if (isCleanExitZeroError(resolvedPlatform, startErr)) {
+        // Clean exit-0 CLI / non-GUI iOS binary: report exited state instead of throwing a crash error
+        const measuredBootMs = performance.now() - tBootStart;
+        managed.bootMs = measuredBootMs;
+        managed.state = 'exited';
+        managed.exitInfo = startErr.exit || { code: 0, reason: 'exit', message: startErr.message };
+        managed.pushLog({ level: 'info', tag: 'CLI', message: startErr.message || 'Process exited with status 0' });
+        await backend.stop().catch(() => {});
+        this.sessions.set(sessionId, managed);
+        return managed;
+      }
+      // CRITICAL: always terminate & clean up worker on start() failure so workers never leak or hang shutdown!
+      await backend.stop().catch(() => {});
+      if (!Number.isInteger(startErr?.status)) {
+        startErr.status = 422;
+        startErr.code = startErr.code || 'load-failed';
+      }
+      throw startErr;
+    }
+
+    const { info, initialFrame } = startResult || {};
     const measuredBootMs = performance.now() - tBootStart;
 
     managed.appName = info?.appName || resolvedName || `${resolvedPlatform}-app`;
@@ -766,7 +1513,16 @@ export class SessionManager {
     managed.height = Number(info?.height || opts.height);
     managed.engineMode = info?.engineMode || (workerIsolated ? 'native-worker' : 'native');
     managed.bootMs = Number(info?.bootMs ?? measuredBootMs);
-    managed.state = 'running';
+
+    if (info?.exited || info?.state === 'exited') {
+      managed.state = 'exited';
+      managed.exitInfo = info.exit || { code: info.exitCode ?? 0, reason: 'exit', stdout: info.stdout || '' };
+      if (info.stdout) {
+        managed.pushLog({ level: 'info', tag: 'stdout', message: String(info.stdout) });
+      }
+    } else {
+      managed.state = 'running';
+    }
 
     if (initialFrame) {
       managed.ingestFrame(initialFrame);
@@ -798,6 +1554,7 @@ export class SessionManager {
   }
 
   async stopAll() {
+    clearInterval(this._sweeper);
     const all = [...this.sessions.values()];
     this.sessions.clear();
     await Promise.allSettled(all.map((s) => s.stop()));

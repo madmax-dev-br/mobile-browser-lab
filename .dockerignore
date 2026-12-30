@@ -4,6 +4,7 @@ node_modules
 dist
 tests
 tmp
+web/bundle
 .mbl-cache
 .DS_Store
 ._*

@@ -17,6 +17,7 @@ MBL_NO_CACHE="${MBL_NO_CACHE:-0}"
 MBL_SHOW_HELP=0
 MBL_TMP_DIR=""
 MBL_EPHEMERAL_DIR=""
+MBL_CHILD_PID=""
 
 mbl_log() {
   printf '[mobile-lab] %s\n' "$*" >&2
@@ -36,7 +37,20 @@ mbl_cleanup() {
   fi
 }
 
-trap mbl_cleanup EXIT INT TERM HUP
+mbl_forward_signal() {
+  _msig=$1
+  if [ -n "$MBL_CHILD_PID" ]; then
+    kill "-$_msig" "$MBL_CHILD_PID" 2>/dev/null || true
+    wait "$MBL_CHILD_PID" 2>/dev/null || true
+  fi
+  mbl_cleanup
+  exit 130
+}
+
+trap mbl_cleanup EXIT
+trap 'mbl_forward_signal INT' INT
+trap 'mbl_forward_signal TERM' TERM
+trap 'mbl_forward_signal HUP' HUP
 
 mbl_print_help() {
   cat <<'EOF'
@@ -54,7 +68,7 @@ Bootstrapper options:
 Runtime options (forwarded to native host runtime):
   --port <port>          HTTP/WS server port (default: 8787)
   --host <host>          Bind address (default: 127.0.0.1, or 0.0.0.0 in Docker)
-  --app <path>           Launch a local .apk, .ipa, .app, or .zip
+  --app <path>           Launch a local .apk, .aab, .ipa, .app, or .zip
   --demo <id>            Launch a bundled demo (android, ios, or demo id)
   --headless             Run directly on host CPU without HTTP UI/browser
   --screenshot <out.png> Capture real rendered frame to PNG and exit
@@ -208,7 +222,7 @@ else
 fi
 
 # Resolve JS runtime:
-#   1. Ultra-fast cached path (avoids spawning `node -v` on repeat runs)
+#   1. Validated cached runtime path (verifying Node >= 20 or active bun)
 #   2. Fast path: existing node (>= 20) in PATH (or bun if node missing/old)
 #   3. Zero-install path: download portable standalone Node.js binary into MBL_ROOT/node/
 MBL_RUNTIME_BIN=""
@@ -235,14 +249,22 @@ if [ "${MBL_FORCE_PORTABLE_NODE:-0}" != "1" ]; then
   if [ "$MBL_NO_CACHE" != "1" ] && [ -r "$_mbl_rt_cache" ]; then
     read -r _mbl_cached_rt < "$_mbl_rt_cache" || _mbl_cached_rt=""
     if [ -n "$_mbl_cached_rt" ] && [ -x "$_mbl_cached_rt" ]; then
-      # Ensure cached system binary still matches current PATH (so bare-PATH tests work accurately)
+      # Ensure cached binary still matches current PATH and meets Node >= 20 (or bun)
       case "$_mbl_cached_rt" in
         "$MBL_ROOT"/*)
-          MBL_RUNTIME_BIN="$_mbl_cached_rt"
+          if mbl_check_node_bin "$_mbl_cached_rt"; then
+            MBL_RUNTIME_BIN="$_mbl_cached_rt"
+          fi
+          ;;
+        */bun)
+          _mbl_path_bun=$(command -v bun 2>/dev/null || true)
+          if [ "${MBL_ALLOW_BUN:-1}" = "1" ] && [ "$_mbl_path_bun" = "$_mbl_cached_rt" ]; then
+            MBL_RUNTIME_BIN="$_mbl_cached_rt"
+          fi
           ;;
         *)
           _mbl_path_node=$(command -v node 2>/dev/null || true)
-          if [ "$_mbl_path_node" = "$_mbl_cached_rt" ]; then
+          if [ "$_mbl_path_node" = "$_mbl_cached_rt" ] && mbl_check_node_bin "$_mbl_cached_rt"; then
             MBL_RUNTIME_BIN="$_mbl_cached_rt"
           fi
           ;;
@@ -259,6 +281,7 @@ if [ "${MBL_FORCE_PORTABLE_NODE:-0}" != "1" ]; then
   fi
   if [ -z "$MBL_RUNTIME_BIN" ] && [ "${MBL_ALLOW_BUN:-1}" = "1" ] && command -v bun >/dev/null 2>&1; then
     MBL_RUNTIME_BIN=$(command -v bun)
+    printf '%s\n' "$MBL_RUNTIME_BIN" > "$_mbl_rt_cache" 2>/dev/null || true
   fi
 fi
 
@@ -310,16 +333,28 @@ if [ -z "$MBL_RUNTIME_BIN" ]; then
   fi
 fi
 
-# Fetch distribution manifest in memory and parse in a single awk pass (zero temp files on cache hit)
+# Fetch distribution manifest in memory and parse robustly (handles pretty-printed OR minified single-line JSON)
 _mbl_manifest_body=$(mbl_fetch_stdout "${MBL_BASE_URL}/bundle/manifest.json") || \
   mbl_die "Could not fetch ${MBL_BASE_URL}/bundle/manifest.json (pass --base-url <url> if running from a custom host)"
 
 _mbl_parsed=$(printf '%s\n' "$_mbl_manifest_body" | awk '
-  /"bundleUrl"/    { sub(/.*"bundleUrl"[ \t]*:[ \t]*"/, "");    sub(/".*/, ""); bu = $0 }
-  /"bundleSha256"/ { sub(/.*"bundleSha256"[ \t]*:[ \t]*"/, ""); sub(/".*/, ""); bs = $0 }
-  /"zstdUrl"/      { sub(/.*"zstdUrl"[ \t]*:[ \t]*"/, "");      sub(/".*/, ""); zu = $0 }
-  /"zstdSha256"/   { sub(/.*"zstdSha256"[ \t]*:[ \t]*"/, "");   sub(/".*/, ""); zs = $0 }
-  END { printf "%s|%s|%s|%s\n", bu, bs, zu, zs }
+  function extract(str, key,    pat, s, q) {
+    pat = "\"" key "\"[ \t\r\n]*:[ \t\r\n]*\""
+    if (match(str, pat)) {
+      s = substr(str, RSTART + RLENGTH)
+      q = index(s, "\"")
+      if (q > 0) return substr(s, 1, q - 1)
+    }
+    return ""
+  }
+  { buf = buf " " $0 }
+  END {
+    bu = extract(buf, "bundleUrl")
+    bs = extract(buf, "bundleSha256")
+    zu = extract(buf, "zstdUrl")
+    zs = extract(buf, "zstdSha256")
+    printf "%s|%s|%s|%s\n", bu, bs, zu, zs
+  }
 ')
 
 _mbl_old_ifs=$IFS
@@ -360,17 +395,34 @@ if [ "$MBL_NO_CACHE" = "1" ] || [ ! -f "$MBL_BUNDLE_DIR/.ready" ]; then
     mbl_die "SHA256 mismatch! expected=$_mbl_bundle_sha actual=$_mbl_actual_sha"
   fi
 
-  _mbl_stage="$MBL_TMP_DIR/stage"
+  _mbl_stage="$MBL_ROOT/bundles/.stage-${_mbl_short_sha}-$$"
+  rm -rf "$_mbl_stage"
   mkdir -p "$_mbl_stage"
   if [ "$_mbl_use_zstd" = "1" ]; then
-    zstd -dc "$_mbl_archive" | tar -xf - -C "$_mbl_stage" || mbl_die "Failed to extract zstd bundle"
+    zstd -dc "$_mbl_archive" | tar -xf - -C "$_mbl_stage" || { rm -rf "$_mbl_stage"; mbl_die "Failed to extract zstd bundle"; }
   else
-    tar -xzf "$_mbl_archive" -C "$_mbl_stage" || mbl_die "Failed to extract tar.gz bundle"
+    tar -xzf "$_mbl_archive" -C "$_mbl_stage" || { rm -rf "$_mbl_stage"; mbl_die "Failed to extract tar.gz bundle"; }
   fi
 
   touch "$_mbl_stage/.ready"
-  rm -rf "$MBL_BUNDLE_DIR"
-  mv "$_mbl_stage" "$MBL_BUNDLE_DIR"
+  if [ "$MBL_NO_CACHE" = "1" ] && [ -d "$MBL_BUNDLE_DIR" ]; then
+    _mbl_old_dir="$MBL_ROOT/bundles/.old-${_mbl_short_sha}-$$"
+    mv "$MBL_BUNDLE_DIR" "$_mbl_old_dir" 2>/dev/null || true
+    mv "$_mbl_stage" "$MBL_BUNDLE_DIR" 2>/dev/null || rm -rf "$_mbl_stage"
+    rm -rf "$_mbl_old_dir" 2>/dev/null || true
+  elif [ -f "$MBL_BUNDLE_DIR/.ready" ]; then
+    # Another concurrent runner already installed the exact same SHA256 bundle
+    rm -rf "$_mbl_stage"
+  else
+    if ! mv "$_mbl_stage" "$MBL_BUNDLE_DIR" 2>/dev/null; then
+      if [ -f "$MBL_BUNDLE_DIR/.ready" ]; then
+        rm -rf "$_mbl_stage"
+      else
+        rm -rf "$MBL_BUNDLE_DIR"
+        mv "$_mbl_stage" "$MBL_BUNDLE_DIR"
+      fi
+    fi
+  fi
   rm -f "$_mbl_archive"
 fi
 
@@ -385,11 +437,15 @@ if [ ! -f "$MBL_BUNDLE_DIR/runtime/cli.mjs" ]; then
 fi
 
 # Launch native runtime!
-# In --ephemeral mode, do NOT exec so the EXIT trap cleans up MBL_EPHEMERAL_DIR cleanly.
+# In --ephemeral mode, run as background child + wait so INT/TERM/HUP forward cleanly
+# and the EXIT trap removes MBL_EPHEMERAL_DIR even when killed by SIGTERM.
 if [ "$MBL_EPHEMERAL" = "1" ]; then
   set +e
-  "$MBL_RUNTIME_BIN" "$MBL_BUNDLE_DIR/runtime/cli.mjs" "$@"
+  "$MBL_RUNTIME_BIN" "$MBL_BUNDLE_DIR/runtime/cli.mjs" "$@" &
+  MBL_CHILD_PID=$!
+  wait "$MBL_CHILD_PID"
   _mbl_rc=$?
+  MBL_CHILD_PID=""
   set -e
   exit "$_mbl_rc"
 else

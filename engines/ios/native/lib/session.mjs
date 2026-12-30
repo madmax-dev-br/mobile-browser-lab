@@ -7,12 +7,12 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { readFile, stat, readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { HttpError, badRequest, conflict, notFound, timeoutError } from './errors.mjs';
 import { hostDeviceMemory, workerHeapMb } from './memory.mjs';
 import { createScreenPainter } from './screen.mjs';
 
-const DEFAULT_PAGE_DIR = path.resolve(new URL('../../../web', import.meta.url).pathname);
+const DEFAULT_PAGE_DIR = path.resolve(fileURLToPath(new URL('../../../web', import.meta.url)));
 const VM_WORKER_URL = new URL('./vm-worker.mjs', import.meta.url);
 const LOG_RING = 5000, NET_RING = 2000, TRACE_RING = 4000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -61,7 +61,8 @@ export function loadPageModules(pageDir = DEFAULT_PAGE_DIR) {
     imp('plugins/plugin-host.mjs'),
     imp('layout-panel.mjs'),
     imp('lib/host-map.js'),
-  ]).then(([engineApi, devices, bundle, analyze, codec, pluginHost, layoutPanel, hostMap]) => ({
+    imp('ios/ipa-compat.mjs').catch(() => null),
+  ]).then(([engineApi, devices, bundle, analyze, codec, pluginHost, layoutPanel, hostMap, ipaCompat]) => ({
     root,
     engineApi,
     devices,
@@ -71,6 +72,7 @@ export function loadPageModules(pageDir = DEFAULT_PAGE_DIR) {
     pluginHost,
     layoutPanel,
     hostMap,
+    ipaCompat,
   }));
   pageModulesCache.set(root, p);
   return p;
@@ -95,7 +97,7 @@ export class IosSession extends EventEmitter {
     this.setMaxListeners(100);
     this.id = id;
     this.pageDir = path.resolve(pageDir);
-    this.canvaskitDir = canvaskitDir ?? path.resolve(new URL('../vendor/canvaskit/0.42.0', import.meta.url).pathname);
+    this.canvaskitDir = canvaskitDir ?? path.resolve(fileURLToPath(new URL('../vendor/canvaskit/0.42.0', import.meta.url)));
     this.painter = painter ?? createScreenPainter({ pageDir: this.pageDir, canvaskitDir: this.canvaskitDir });
     this.ownPainter = !painter;
     this.appDataDir = appDataDir;
@@ -123,6 +125,9 @@ export class IosSession extends EventEmitter {
     this.lastExit = null;
     this.lastReport = null;
     this.diagnostics = null;
+    this.thrown = null;
+    this.compat = null;
+    this.relayOrigin = null;
     this.statusBarStyle = null;
     this.statusBarHidden = false;
     this.textFocus = null;
@@ -255,9 +260,28 @@ export class IosSession extends EventEmitter {
     this._bindEngineEvents();
   }
 
+  _updateStatusBarFromFrame(frame) {
+    if (!frame || typeof frame !== 'object') return;
+    if (frame.statusBar && typeof frame.statusBar === 'object') {
+      const rawStyle = frame.statusBar.style;
+      if (rawStyle !== undefined) {
+        this.statusBarStyle = rawStyle === 'lightContent' ? 'light' : rawStyle === 'darkContent' ? 'dark' : rawStyle;
+      }
+      if ('hidden' in frame.statusBar) {
+        this.statusBarHidden = !!frame.statusBar.hidden;
+      }
+    }
+    if ('statusBarStyle' in frame) this.statusBarStyle = frame.statusBarStyle;
+    if ('statusBarHidden' in frame) this.statusBarHidden = !!frame.statusBarHidden;
+  }
+
   _bindEngineEvents() {
     const eng = this.engine;
     eng.on('frame', (frame) => {
+      if (frame && (frame.binary || frame.rawJson) && !frame.headless) {
+        try { this.mods?.codec?.decodeFrameInPlace?.(frame); } catch { /* ignore */ }
+      }
+      this._updateStatusBarFromFrame(frame);
       if (frame?.launchScreen) {
         if (!this.lastFrame) this.lastFrame = frame;
         return;
@@ -326,17 +350,41 @@ export class IosSession extends EventEmitter {
         if (this.traceLines.length > TRACE_RING) this.traceLines.shift();
       }
     });
-    eng.on('diagnostics', (d) => { this.diagnostics = d; });
-    eng.on('report', (r) => { this.lastReport = r; });
+    eng.on('diagnostics', (d) => { this.diagnostics = d; this.emit('diagnostics', d); });
+    eng.on('report', (r) => { this.lastReport = r; this.emit('report', r); });
+    eng.on('thrown', (t) => { this.thrown = t; this.emit('thrown', t); });
+    eng.on('orientation-request', (d) => {
+      const want = d?.raw === 3 || d?.raw === 4 ? 'landscape' : 'portrait';
+      if (this.settings && this.settings.orientation !== want) {
+        this.settings = this.mods.devices.sanitizeSettings({ ...this.settings, orientation: want });
+        this._pushEnvironment();
+      }
+      this.emit('orientation-request', { ...d, orientation: want });
+    });
+    eng.on('webview', (m) => { this.emit('webview', m); });
+    eng.on('openurl', (m) => { this.emit('openurl', m); });
+    eng.on('notification', (n) => { this.emit('notification', n); });
     eng.on('exit', (e) => {
       this.running = false;
       this.lastExit = e;
-      this.state = e?.reason === 'crash' || e?.reason === 'error' ? 'crashed' : 'stopped';
+      this.state = e?.reason === 'crash' || e?.reason === 'error'
+        ? 'crashed'
+        : e?.reason === 'exit'
+          ? 'exited'
+          : 'stopped';
       this._notifySignal();
       this.emit('exit', e);
     });
     // Server-side non-interactive defaults (never hang waiting for a human dialog):
-    eng.on('permission', (p) => { if (p?.id !== undefined) eng.permissionAnswer({ id: p.id, value: 'denied', once: true }); });
+    // Note: worker.mjs emits 'permission-prompt' (not 'permission'); subscribe to both for safety.
+    const onPermissionPrompt = (p) => {
+      if (!p || p.id === undefined) return;
+      const ev = { ...p, handled: false };
+      this.emit('permission-prompt', ev);
+      if (!ev.handled) eng.permissionAnswer({ id: p.id, value: 'denied', once: true });
+    };
+    eng.on('permission-prompt', onPermissionPrompt);
+    eng.on('permission', onPermissionPrompt);
     eng.on('webauth', (w) => { if (w?.id !== undefined) eng.webAuthAnswer({ id: w.id, url: null }); });
     eng.on('share', (s) => { if (s?.id !== undefined) eng.shareAnswer({ id: s.id, completed: false }); });
   }
@@ -348,8 +396,8 @@ export class IosSession extends EventEmitter {
     this.engine.prewarm({});
   }
 
-  /** Loads an .ipa, zipped .app, or .app directory, analyzes it, and optionally starts it. */
-  async load(input, { fileName = 'app.ipa', config = {}, launch = true, waitFrame = false, timeoutMs = 120000 } = {}) {
+  /** Loads an .ipa, zipped .app, .app directory, or raw arm64 Mach-O executable, analyzes it, and optionally starts it. */
+  async load(input, { fileName = 'app.ipa', config = {}, launch = true, waitFrame = false, allowCleanExit = false, timeoutMs = 120000 } = {}) {
     this.touch();
     await this._ensureInit();
     const t0 = performance.now();
@@ -367,16 +415,23 @@ export class IosSession extends EventEmitter {
       } else {
         const buf = await readFile(resolved);
         rawBytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-        bundle = this.mods.bundle.bundleFromZip(rawBytes, { name: path.basename(resolved), size: rawBytes.length });
+        const displayName = path.basename(resolved);
+        bundle = this.mods.bundle.isMachO(rawBytes)
+          ? this.mods.bundle.bundleFromExecutable(rawBytes, displayName)
+          : this.mods.bundle.bundleFromZip(rawBytes, { name: displayName, size: rawBytes.length });
       }
     } else if (input instanceof Uint8Array || Buffer.isBuffer(input)) {
       rawBytes = input instanceof Uint8Array ? input : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-      bundle = this.mods.bundle.bundleFromZip(rawBytes, { name: fileName || 'app.ipa', size: rawBytes.length });
+      const displayName = fileName || 'app.ipa';
+      bundle = this.mods.bundle.isMachO(rawBytes)
+        ? this.mods.bundle.bundleFromExecutable(rawBytes, displayName)
+        : this.mods.bundle.bundleFromZip(rawBytes, { name: displayName, size: rawBytes.length });
     } else {
-      throw badRequest('load requires a file path (.ipa / .zip / .app directory) or Uint8Array');
+      throw badRequest('load requires a file path (.ipa / .zip / .app directory / Mach-O) or Uint8Array');
     }
 
     const info = await this.mods.analyze.analyzeBundle(bundle);
+    this.compat = this.mods.ipaCompat?.analyzeIpaCompatibility?.(info) ?? null;
     if (!info.canRun) {
       const reasons = (info.refusals ?? []).map((r) => `${r.code}: ${r.message}`).join('; ');
       throw new HttpError(422, 'app-refused', `${info.displayName ?? bundle.name} cannot be run: ${reasons || 'refused'}`, { refusals: info.refusals });
@@ -395,7 +450,7 @@ export class IosSession extends EventEmitter {
 
     if (launch) {
       await this.start();
-      if (waitFrame) await this.waitFrame({ timeoutMs });
+      if (waitFrame) await this.waitFrame({ timeoutMs, allowCleanExit });
     }
     return this.status();
   }
@@ -422,6 +477,42 @@ export class IosSession extends EventEmitter {
   }
 
   _applyConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return;
+    const normalized = { ...cfg };
+    if (normalized.darkTheme !== undefined && normalized.dark === undefined) normalized.dark = !!normalized.darkTheme;
+    if (typeof normalized.appearance === 'string' && normalized.dark === undefined) {
+      normalized.dark = normalized.appearance.toLowerCase() === 'dark';
+    }
+    if (normalized.tolerateMissing !== undefined && normalized.tolerate === undefined) {
+      normalized.tolerate = normalized.tolerateMissing === true || normalized.tolerateMissing === 'report' ? 'report' : 'off';
+    }
+    if (typeof normalized.tolerate === 'boolean') {
+      normalized.tolerate = normalized.tolerate ? 'report' : 'off';
+    }
+    if (typeof normalized.dynamicType === 'string' && this.mods?.devices?.DYNAMIC_TYPE) {
+      const idx = this.mods.devices.DYNAMIC_TYPE.findIndex((d) => d.id.toLowerCase() === normalized.dynamicType.toLowerCase());
+      if (idx >= 0) normalized.dynamicType = idx;
+    }
+    if (Number.isFinite(Number(normalized.fontScale)) && normalized.dynamicType === undefined) {
+      const fs = Number(normalized.fontScale);
+      const stops = [0.82, 0.88, 0.94, 1.0, 1.12, 1.24, 1.35, 1.5, 1.65, 1.85, 2.1, 2.35];
+      let best = 3, bestDist = Infinity;
+      for (let i = 0; i < stops.length; i++) {
+        const d = Math.abs(stops[i] - fs);
+        if (d < bestDist) { bestDist = d; best = i; }
+      }
+      normalized.dynamicType = best;
+    }
+    if (Array.isArray(normalized.launchArgs)) {
+      normalized.launchArgs = normalized.launchArgs.map((a) => (/\s/.test(String(a)) ? `"${String(a)}"` : String(a))).join(' ');
+    }
+    if (typeof normalized.connectivity === 'string') {
+      normalized.network = { ...(normalized.network && typeof normalized.network === 'object' ? normalized.network : {}), connectivity: normalized.connectivity };
+    }
+    if (normalized.relayOrigin !== undefined || normalized.network?.relayOrigin !== undefined) {
+      this.relayOrigin = normalized.network?.relayOrigin ?? normalized.relayOrigin ?? null;
+    }
+
     const next = structuredClone(this.settings);
     const merge = (target, source) => {
       if (!source || typeof source !== 'object') return;
@@ -434,14 +525,14 @@ export class IosSession extends EventEmitter {
         }
       }
     };
-    merge(next, cfg);
-    if (Array.isArray(cfg.hostMap)) next.network.hostMap = this.mods.hostMap.sanitizeHostMap(cfg.hostMap);
+    merge(next, normalized);
+    if (Array.isArray(normalized.hostMap)) next.network.hostMap = this.mods.hostMap.sanitizeHostMap(normalized.hostMap);
     this.settings = this.mods.devices.sanitizeSettings(next);
-    if (Array.isArray(cfg.endpointMocks)) {
-      this.mocks = cfg.endpointMocks.map((m) => ({ id: m.id ?? `mock-${this.mockSeq++}`, enabled: m.enabled !== false, ...m }));
+    if (Array.isArray(normalized.endpointMocks)) {
+      this.mocks = normalized.endpointMocks.map((m) => ({ id: m.id ?? `mock-${this.mockSeq++}`, enabled: m.enabled !== false, ...m }));
     }
-    if (Array.isArray(cfg.blockedCalls)) {
-      this.blocks = cfg.blockedCalls.map((b) => ({ id: b.id ?? `block-${this.blockSeq++}`, enabled: b.enabled !== false, ...b }));
+    if (Array.isArray(normalized.blockedCalls)) {
+      this.blocks = normalized.blockedCalls.map((b) => ({ id: b.id ?? `block-${this.blockSeq++}`, enabled: b.enabled !== false, ...b }));
     }
   }
 
@@ -450,6 +541,7 @@ export class IosSession extends EventEmitter {
     dc.headlessRender = this.settings.headlessRender === true;
     dc.network = {
       ...dc.network,
+      ...(this.relayOrigin ? { relayOrigin: this.relayOrigin } : {}),
       mocks: this.mocks.filter((m) => m.enabled !== false),
       blocks: this.blocks.filter((b) => b.enabled !== false),
     };
@@ -532,7 +624,7 @@ export class IosSession extends EventEmitter {
 
   // ---- Waiting & settling ----
 
-  async waitFrame({ after = null, timeoutMs = 30000, settleMs = 0 } = {}) {
+  async waitFrame({ after = null, timeoutMs = 30000, settleMs = 0, allowCleanExit = false } = {}) {
     this.touch();
     const until = Date.now() + Math.max(0, timeoutMs);
     const has = () => !!(this.lastFrame && !this.lastFrame.launchScreen && (after === null || this.realFrames > after));
@@ -541,6 +633,15 @@ export class IosSession extends EventEmitter {
     }
     if (!has()) {
       if (!this.running) {
+        if (allowCleanExit && this.lastExit?.reason === 'exit' && (this.lastExit?.code === 0 || this.lastExit?.code === undefined)) {
+          return {
+            ready: false,
+            exited: true,
+            exitCode: this.lastExit?.code ?? 0,
+            frames: this.realFrames,
+            exit: this.lastExit,
+          };
+        }
         const msg = this.lastExit?.message ?? 'the app exited before producing a frame';
         throw new HttpError(422, 'app-exited', msg, { exit: this.lastExit });
       }
@@ -867,6 +968,71 @@ export class IosSession extends EventEmitter {
     this.touch();
     if (!this.running) throw conflict('no-app', 'No app is running');
     return this.engine.debugOp(op, args);
+  }
+
+  async lifecycle(phase = 'background', settleMs = 150, source = 'home') {
+    this.touch();
+    if (!this.running || !this.engine?.lifecycle) return { delivered: false };
+    return this.engine.lifecycle(phase, settleMs, source);
+  }
+
+  async openURL(url) {
+    this.touch();
+    if (!this.running || !this.engine?.openURL) return { delivered: false, reason: 'No app is running' };
+    return this.engine.openURL(String(url));
+  }
+
+  async memoryWarning() {
+    this.touch();
+    if (!this.running || !this.engine?.memoryWarning) return { delivered: false };
+    return this.engine.memoryWarning();
+  }
+
+  async setHarReplay(config = null) {
+    this.touch();
+    if (!this.engine?.setHarReplay) return null;
+    return this.engine.setHarReplay(config);
+  }
+
+  async harReplayStatus() {
+    this.touch();
+    if (!this.engine?.harReplayStatus) return null;
+    return this.engine.harReplayStatus();
+  }
+
+  getNetworkLog() {
+    return { requests: [...this.netlog.values()], total: this.netTotal };
+  }
+
+  getDiagnostics() {
+    const lines = [];
+    if (this.compat && this.mods?.ipaCompat?.formatIpaCompatReport) {
+      lines.push(this.mods.ipaCompat.formatIpaCompatReport(this.compat));
+    }
+    if (this.lastReport?.text) {
+      lines.push('', '--- Engine Report ---', this.lastReport.text);
+    }
+    if (this.diagnostics?.summary) {
+      lines.push('', '--- Diagnostics ---', this.diagnostics.summary);
+    }
+    if (this.lastExit) {
+      lines.push('', `--- Exit ---\nreason=${this.lastExit.reason} code=${this.lastExit.code ?? 'n/a'} ${this.lastExit.message ?? ''}`);
+    }
+    if (this.traceLines.length) {
+      lines.push('', '--- Execution Trace (last 60 lines) ---', ...this.traceLines.slice(-60));
+    }
+    return {
+      platform: 'ios',
+      app: this.status().app,
+      device: this.status().device,
+      compat: this.compat,
+      diagnostics: this.diagnostics,
+      report: this.lastReport,
+      thrown: this.thrown,
+      exit: this.lastExit,
+      traceTail: this.traceLines.slice(-100),
+      text: lines.join('\n').trim(),
+    };
   }
 
   status() {

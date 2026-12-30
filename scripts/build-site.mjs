@@ -2,10 +2,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
 import { EngineRegistry } from '../runtime/engine-loader.mjs';
+import { bundleRelaySource } from '../runtime/relay-bridge.mjs';
 import { buildBundle } from './build-bundle.mjs';
 
-const PROJECT_ROOT = path.resolve(new URL('..', import.meta.url).pathname);
+const PROJECT_ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 function parseArgs(argv) {
   const opts = {
@@ -49,7 +51,7 @@ async function main() {
   fs.rmSync(opts.outDir, { recursive: true, force: true });
   fs.mkdirSync(opts.outDir, { recursive: true });
 
-  // 1. Copy web/ (including web/bundle/) -> dist/
+  // 1. Copy web/ (including web/bundle/ and web/coi-sw.js when present) -> dist/
   copyDir(path.join(PROJECT_ROOT, 'web'), opts.outDir);
 
   // 2. Inject static site base URL into dist/run.sh if provided
@@ -61,14 +63,20 @@ async function main() {
     fs.chmodSync(distRunSh, 0o755);
   }
 
-  // 3. Copy web runtimes for both engines into dist/engines/<platform>/
+  // 3. Emit standalone zero-install APK/iOS Lab Relay script (dist/tools/apk-lab-relay.cjs)
+  const toolsDir = path.join(opts.outDir, 'tools');
+  fs.mkdirSync(toolsDir, { recursive: true });
+  const relayOut = path.join(toolsDir, 'apk-lab-relay.cjs');
+  fs.writeFileSync(relayOut, bundleRelaySource({ useCache: false }), 'utf8');
+  fs.chmodSync(relayOut, 0o755);
+
+  // 4. Copy web runtimes for both engines into dist/engines/<platform>/
   for (const platform of ['android', 'ios']) {
     const engWeb = path.join(PROJECT_ROOT, 'engines', platform, 'web');
     const dstEng = path.join(opts.outDir, 'engines', platform);
     if (fs.existsSync(engWeb)) {
       copyDir(engWeb, dstEng);
     }
-    // Also copy top-level web-adapter.mjs if not already inside engines/<platform>/web/
     const topWebAdapter = path.join(PROJECT_ROOT, 'engines', platform, 'web-adapter.mjs');
     const dstWebAdapter = path.join(dstEng, 'web-adapter.mjs');
     if (fs.existsSync(topWebAdapter) && !fs.existsSync(dstWebAdapter)) {
@@ -83,7 +91,7 @@ async function main() {
     }
   }
 
-  // 4. Generate static dist/demos/manifest.json with subpath-safe relative URLs for browser-only mode
+  // 5. Generate static dist/demos/manifest.json with subpath-safe relative URLs for browser-only mode
   const registry = new EngineRegistry(PROJECT_ROOT);
   await registry.loadAll();
   const demos = registry.listDemos().map((d) => ({
@@ -98,10 +106,10 @@ async function main() {
   fs.mkdirSync(path.join(opts.outDir, 'demos'), { recursive: true });
   fs.writeFileSync(path.join(opts.outDir, 'demos', 'manifest.json'), JSON.stringify(demosManifest, null, 2) + '\n');
 
-  // 5. Disable Jekyll on GitHub Pages so underscore-prefixed files and all engine assets serve untouched
+  // 6. Disable Jekyll on GitHub Pages so underscore-prefixed files and all engine assets serve untouched
   fs.writeFileSync(path.join(opts.outDir, '.nojekyll'), '', 'utf8');
 
-  // 6. Write Cloudflare Pages / Netlify _headers file for COOP/COEP + CORP (SharedArrayBuffer support)
+  // 7. Write Cloudflare Pages / Netlify _headers file for COOP/COEP + CORP (SharedArrayBuffer support)
   const headersContent = `/*
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
@@ -110,6 +118,10 @@ async function main() {
 /bundle/*
   Access-Control-Allow-Origin: *
   Cache-Control: public, max-age=300
+
+/tools/*
+  Access-Control-Allow-Origin: *
+  Cache-Control: no-cache
 
 /run.sh
   Content-Type: text/x-shellscript; charset=utf-8

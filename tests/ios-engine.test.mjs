@@ -138,15 +138,29 @@ test('iOS native session: boot 03-counter.ipa, verify RGBA/PNG frames, interacti
       'Invalid PNG signature'
     );
 
-    // Find Increment button via layoutBounds or text tap and verify real pixel update
+    // Find Increment button via layoutBounds (object { screen, elements } or array) and verify real pixel update
     let tapX = 195;
     let tapY = 440;
     if (typeof session.getLayoutBounds === 'function') {
       const bounds = await session.getLayoutBounds();
-      const target = bounds?.find?.((b) => /increment|\+/i.test(String(b.text || b.label || '')));
-      if (target && Number.isFinite(target.x) && Number.isFinite(target.y)) {
-        tapX = target.x + (target.w || target.width || 0) / 2;
-        tapY = target.y + (target.h || target.height || 0) / 2;
+      const elements = Array.isArray(bounds) ? bounds : (bounds?.elements || []);
+      const target = elements.find((b) =>
+        /increment|\+/i.test(String(b.text || b.label || b.name || (Array.isArray(b.texts) ? b.texts.join(' ') : '')))
+      );
+      if (target) {
+        const box = target.bounds || target;
+        if (
+          Number.isFinite(box.left) &&
+          Number.isFinite(box.right) &&
+          Number.isFinite(box.top) &&
+          Number.isFinite(box.bottom)
+        ) {
+          tapX = (box.left + box.right) / 2;
+          tapY = (box.top + box.bottom) / 2;
+        } else if (Number.isFinite(box.x) && Number.isFinite(box.y)) {
+          tapX = box.x + (box.w || box.width || 0) / 2;
+          tapY = box.y + (box.h || box.height || 0) / 2;
+        }
       }
     }
     await session.sendInput({ type: 'tap', x: tapX, y: tapY });

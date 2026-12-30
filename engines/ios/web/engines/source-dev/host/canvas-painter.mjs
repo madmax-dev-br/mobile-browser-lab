@@ -560,7 +560,7 @@ function stepAnalyzeLayer(ctx, c, i, meta, stack, own) {
         expandBox(parent, bx0, by0, bx1, by1, null);
       }
     }
-  } else if (c.kind === 'save' || c.kind === 'restore' || c.kind === 'clip' || c.kind === 'mask') {
+  } else if (c.kind === 'save' || c.kind === 'restore' || c.kind === 'clip' || c.kind === 'mask' || c.kind === 'glass' || c.kind === 'endGlass') {
     if (c.kind === 'mask' && stack.length) stack[stack.length - 1].full = true;
   } else if (stack.length) {
     const top = stack[stack.length - 1];
@@ -588,6 +588,10 @@ function stepPaintOp(c, index, state) {
       break;
     case 'restore':
       state.cur.restore();
+      break;
+    case 'glass':
+    case 'endGlass':
+      // Liquid Glass backdrop markers for painters with backdrop sampling; 2D canvas draws the measured fallback bracketed inside.
       break;
     case 'clip':
       trace(state.cur, c.d);

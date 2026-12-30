@@ -3,14 +3,14 @@
 // over canvaskit-2d.mjs — zero Chromium, zero DOM, zero native addons.
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadCanvasKit, createCanvasKitEnv } from './canvaskit-2d.mjs';
 
 export const MAX_SCREENSHOT_SIDE = 4096;
 
 export function createScreenPainter({ pageDir, canvaskitDir = null } = {}) {
-  const pageRoot = path.resolve(pageDir ?? new URL('../../../web', import.meta.url).pathname);
-  const ckDir = canvaskitDir ?? path.resolve(new URL('../vendor/canvaskit/0.42.0', import.meta.url).pathname);
+  const pageRoot = path.resolve(pageDir ?? fileURLToPath(new URL('../../../web', import.meta.url)));
+  const ckDir = canvaskitDir ?? path.resolve(fileURLToPath(new URL('../vendor/canvaskit/0.42.0', import.meta.url)));
   let ready = null;
 
   async function init() {
@@ -277,6 +277,86 @@ export function createScreenPainter({ pageDir, canvaskitDir = null } = {}) {
         return { bytes, mimeType, width: outW, height: outH, screenBounds, skipped, paintMs, encodeMs };
       } finally {
         if (ownsCanvas) canvas.dispose();
+      }
+    },
+
+    /**
+     * Paints a clean terminal-style console screen for non-GUI / CLI arm64 Mach-O programs
+     * that print stdout/stderr and exit cleanly (exit status 0) without a UIKit/SwiftUI surface.
+     */
+    async paintConsoleFrame({
+      width = 390,
+      height = 844,
+      title = 'iOS CLI Binary',
+      subtitle = 'Exited with status 0',
+      lines = [],
+      format = 'rgba',
+      quality = 0.9,
+      dark = true,
+    } = {}) {
+      const s = await get();
+      const W = Math.max(100, Math.min(MAX_SCREENSHOT_SIDE, Math.round(Number(width) || 390)));
+      const H = Math.max(100, Math.min(MAX_SCREENSHOT_SIDE, Math.round(Number(height) || 844)));
+      const t0 = performance.now();
+      const canvas = new s.env.OffscreenCanvas(W, H);
+      try {
+        const ctx = canvas.getContext('2d');
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = dark ? '#0b1020' : '#f8fafc';
+        ctx.fillRect(0, 0, W, H);
+        // Header bar
+        ctx.fillStyle = dark ? '#111936' : '#e2e8f0';
+        ctx.fillRect(0, 0, W, 88);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillRect(0, 86, W, 2);
+        ctx.fillStyle = dark ? '#f1f5f9' : '#0f172a';
+        ctx.font = 'bold 16px sans-serif';
+        ctx.fillText(String(title || 'iOS Program').slice(0, 44), 16, 46);
+        ctx.fillStyle = dark ? '#94a3b8' : '#475569';
+        ctx.font = '12px sans-serif';
+        ctx.fillText(String(subtitle || '').slice(0, 60), 16, 68);
+        // Console lines
+        ctx.font = '12px monospace';
+        const lineH = 18;
+        const maxChars = Math.max(24, Math.floor((W - 32) / 7.2));
+        const wrapped = [];
+        for (const raw of lines) {
+          const text = String(raw?.message ?? raw ?? '');
+          const level = raw?.level || raw?.stream || 'info';
+          for (const part of text.split(/\r?\n/)) {
+            if (!part) { wrapped.push({ level, text: '' }); continue; }
+            for (let i = 0; i < part.length; i += maxChars) {
+              wrapped.push({ level, text: part.slice(i, i + maxChars) });
+            }
+          }
+        }
+        const maxLines = Math.max(1, Math.floor((H - 120) / lineH));
+        const visible = wrapped.slice(-maxLines);
+        if (visible.length === 0) {
+          ctx.fillStyle = dark ? '#64748b' : '#64748b';
+          ctx.fillText('(no stdout/stderr output)', 16, 114);
+        } else {
+          let y = 114;
+          for (const row of visible) {
+            ctx.fillStyle = row.level === 'stderr' || row.level === 'error'
+              ? '#f87171'
+              : row.level === 'warn'
+                ? '#fbbf24'
+                : (dark ? '#e2e8f0' : '#1e293b');
+            ctx.fillText(row.text, 16, y);
+            y += lineH;
+          }
+        }
+        ctx.restore();
+        const paintMs = +(performance.now() - t0).toFixed(2);
+        const tEnc0 = performance.now();
+        const bytes = canvas.encode(format, quality);
+        const encodeMs = +(performance.now() - tEnc0).toFixed(2);
+        const mimeType = format === 'rgba' ? 'application/octet-stream' : format === 'jpeg' || format === 'jpg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
+        return { bytes, mimeType, width: W, height: H, screenBounds: { left: 0, top: 0, right: W, bottom: H }, skipped: [], paintMs, encodeMs };
+      } finally {
+        canvas.dispose();
       }
     },
 

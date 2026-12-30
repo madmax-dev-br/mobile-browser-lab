@@ -140,7 +140,10 @@ globalThis.Worker = class NodeWebWorker {
     this.onerror = null;
     this._listeners = new Map();
     this._thread = new NodeWorker(NESTED_WORKER_URL, {
-      workerData: { workerURL: resolved.href },
+      workerData: {
+        workerURL: resolved.href,
+        crossOriginIsolated: workerData.crossOriginIsolated === true,
+      },
       execArgv: [],
       name: options.name ?? 'ios-nested-worker',
     });

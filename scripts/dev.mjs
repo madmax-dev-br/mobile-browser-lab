@@ -2,9 +2,10 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildBundle } from './build-bundle.mjs';
 
-const PROJECT_ROOT = path.resolve(new URL('..', import.meta.url).pathname);
+const PROJECT_ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const MANIFEST_PATH = path.join(PROJECT_ROOT, 'web', 'bundle', 'manifest.json');
 
 async function main() {

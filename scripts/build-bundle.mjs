@@ -4,8 +4,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { fileURLToPath } from 'node:url';
 
-const PROJECT_ROOT = path.resolve(new URL('..', import.meta.url).pathname);
+const PROJECT_ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const BUNDLE_OUT_DIR = path.join(PROJECT_ROOT, 'web', 'bundle');
 
 function sha256File(filePath) {
@@ -38,7 +39,17 @@ function countFiles(dirPath) {
     const stat = fs.lstatSync(cur);
     if (stat.isDirectory()) {
       for (const name of fs.readdirSync(cur)) {
-        if (name === '.git' || name === 'node_modules' || name === '.DS_Store' || name.startsWith('._')) continue;
+        if (
+          name === '.git' ||
+          name === 'node_modules' ||
+          name === '.DS_Store' ||
+          name === '.screenshots' ||
+          name === 'tmp' ||
+          name.startsWith('._') ||
+          name.endsWith('.log')
+        ) {
+          continue;
+        }
         if (cur === path.join(PROJECT_ROOT, 'web') && name === 'bundle') continue;
         stack.push(path.join(cur, name));
       }
@@ -77,6 +88,9 @@ export async function buildBundle({ skipZstd = false } = {}) {
     '--exclude=*/node_modules',
     '--exclude=.DS_Store',
     '--exclude=*/.DS_Store',
+    '--exclude=.screenshots',
+    '--exclude=*/.screenshots',
+    '--exclude=*.log',
     '--exclude=._*',
     '--exclude=*/._*',
   ];
@@ -189,7 +203,7 @@ export async function buildBundle({ skipZstd = false } = {}) {
   return manifest;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const skipZstd = process.argv.includes('--no-zstd');
   buildBundle({ skipZstd }).catch((err) => {
     console.error('[build-bundle] Failed:', err);

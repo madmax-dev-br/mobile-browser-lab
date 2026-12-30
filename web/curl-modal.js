@@ -1,11 +1,11 @@
 /**
- * Mobile Browser Lab — Zero-Install `curl` Launcher Modal & Custom Native Connector
+ * Mobile Browser Lab — Zero-Install `curl` Launcher Modal, Local Native Connector,
+ * and Browser-Mode Zero-Install APK Lab Relay (`curl | node`) helper.
  * Populates the deployed site base URL (including subpaths such as GitHub Pages
- * `/mobile-browser-lab`) dynamically into copyable 1-line commands for
- * macOS, Linux, Ephemeral mode, Docker (Debian + Alpine), and Headless CI.
+ * `/mobile-browser-lab`) dynamically into copyable 1-line commands.
  */
 
-import { getAppBaseUrl } from './ws-client.js';
+import { getAppBaseUrl, localNetworkAccess, probeRelay } from './ws-client.js';
 
 export function getSiteBaseUrl() {
   return getAppBaseUrl({ allowFileFallback: true });
@@ -41,9 +41,10 @@ export async function copyToClipboard(text) {
 }
 
 export class CurlLauncherModal {
-  constructor({ onConnectCustomUrl, onDisconnectCustomUrl, onToast }) {
+  constructor({ onConnectCustomUrl, onDisconnectCustomUrl, onRelayDetected, onToast }) {
     this.onConnectCustomUrl = onConnectCustomUrl;
     this.onDisconnectCustomUrl = onDisconnectCustomUrl;
+    this.onRelayDetected = onRelayDetected || (() => {});
     this.onToast = onToast || (() => {});
 
     this.backdrop = document.getElementById('curl-modal-backdrop');
@@ -63,6 +64,7 @@ export class CurlLauncherModal {
 
     this.activeTab = 'instant';
     this.appExt = 'apk'; // Toggle between ./MyApp.apk and ./MyApp.ipa in the "app" tab
+    this.relayPlatform = 'none'; // 'none' | 'android' | 'ios'
 
     this._bindEvents();
     this._syncMiniBar();
@@ -77,6 +79,24 @@ export class CurlLauncherModal {
     return `curl -fsSL ${this.origin}/run.sh | sh`;
   }
 
+  get relayCommand() {
+    const scriptUrl = `${this.origin}/tools/apk-lab-relay.cjs`;
+    const args = [];
+    try {
+      const parsed = new URL(this.origin);
+      const defaults = ['https://madmax-dev-br.github.io', 'http://127.0.0.1:8765', 'http://localhost:8765'];
+      if (!defaults.includes(parsed.origin)) {
+        args.push('--origin', parsed.origin);
+      }
+    } catch {
+      // ignore
+    }
+    if (this.relayPlatform === 'android' || this.relayPlatform === 'ios') {
+      args.push('--platform', this.relayPlatform);
+    }
+    return args.length ? `curl -fsSL ${scriptUrl} | node - ${args.join(' ')}` : `curl -fsSL ${scriptUrl} | node`;
+  }
+
   _bindEvents() {
     this.closeBtn?.addEventListener('click', () => this.close());
     this.backdrop?.addEventListener('click', (e) => {
@@ -84,6 +104,7 @@ export class CurlLauncherModal {
     });
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !this.backdrop?.hidden) {
+        e.preventDefault();
         this.close();
       }
     });
@@ -112,6 +133,14 @@ export class CurlLauncherModal {
       this.setFeedback('Probing local native engine…');
       this.connectBtn.disabled = true;
       try {
+        const lna = await localNetworkAccess();
+        if (lna === 'denied') {
+          this.setFeedback(
+            'Browser Local Network Access permission is blocked for this origin. Allow loopback access in site settings and retry.',
+            'error'
+          );
+          return;
+        }
         await this.onConnectCustomUrl(rawUrl);
       } finally {
         this.connectBtn.disabled = false;
@@ -199,7 +228,7 @@ export class CurlLauncherModal {
             tag: 'Options',
             tagClass: 'ios',
             cmd: `curl -fsSL ${o}/run.sh | sh -s -- --port 8787 --no-open`,
-            note: 'Great for connecting a remote tab directly via the Local Native Engine URL field below.',
+            note: 'Connect a static browser tab directly via the Local Native Engine URL field below.',
           },
         ];
       case 'app':
@@ -210,14 +239,14 @@ export class CurlLauncherModal {
             tagClass: this.appExt === 'ipa' ? 'ios' : '',
             toggleExt: true,
             cmd: `curl -fsSL ${o}/run.sh | sh -s -- --app ${sampleApp}`,
-            note: 'Auto-detects Android (.apk) or iOS (.ipa / .app.zip) and boots it directly on host CPU threads with zero CORS limits.',
+            note: 'Auto-detects Android (.apk, .aab, .xapk) or iOS (.ipa, .app, .app.zip, Mach-O) and boots on host CPU threads with zero CORS limits.',
           },
           {
             title: 'Boot a Built-In Demo Immediately',
             tag: 'Demo',
             tagClass: 'ios',
-            cmd: `curl -fsSL ${o}/run.sh | sh -s -- --demo ios-counter`,
-            note: 'Pass any demo ID (e.g. android-counter or ios-counter) to jump straight into a running session.',
+            cmd: `curl -fsSL ${o}/run.sh | sh -s -- --demo android-dashboard`,
+            note: 'Available demo IDs: android-dashboard, android-navigation, ios-counter, ios-realistic (or shorthand: android / ios).',
           },
         ];
       case 'ephemeral':
@@ -227,7 +256,7 @@ export class CurlLauncherModal {
             tag: 'Zero Files Left',
             tagClass: '',
             cmd: `curl -fsSL ${o}/run.sh | sh -s -- --ephemeral`,
-            note: 'Extracts into an isolated temporary directory (mktemp -d) and wipes every file automatically on Ctrl-C / exit.',
+            note: 'Extracts into an isolated temporary directory (mktemp -d) and wipes every file automatically on Ctrl-C / SIGTERM / exit.',
           },
           {
             title: 'Ephemeral + Specific App',
@@ -243,14 +272,14 @@ export class CurlLauncherModal {
             title: 'Debian Bookworm Slim (Bare Container — No Node Installed)',
             tag: 'glibc Docker',
             tagClass: 'docker',
-            cmd: `docker run --rm -p 8787:8787 debian:bookworm-slim sh -c "apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null && curl -fsSL ${o}/run.sh | sh -s -- --host 0.0.0.0 --port 8787"`,
-            note: 'Proves 100% OS-agnostic Linux execution: pulls a portable Linux Node runtime + Mobile Browser Lab bundle automatically.',
+            cmd: `docker run --rm -p 8787:8787 debian:bookworm-slim sh -c "apt-get update -qq && apt-get install -y -qq ca-certificates curl tar >/dev/null && curl -fsSL ${o}/run.sh | sh -s -- --host 0.0.0.0 --port 8787 --no-open"`,
+            note: 'OS-agnostic Linux execution: pulls a portable Linux Node runtime + Mobile Browser Lab bundle automatically with zero preinstalled Node.',
           },
           {
             title: 'Alpine Linux (musl Container — Ultra Minimal)',
             tag: 'musl Docker',
             tagClass: 'docker',
-            cmd: `docker run --rm -p 8787:8787 alpine:3.20 sh -c "apk add --no-cache curl ca-certificates >/dev/null && curl -fsSL ${o}/run.sh | sh -s -- --host 0.0.0.0 --port 8787"`,
+            cmd: `docker run --rm -p 8787:8787 alpine:3.20 sh -c "apk add --no-cache ca-certificates curl tar >/dev/null && curl -fsSL ${o}/run.sh | sh -s -- --host 0.0.0.0 --port 8787 --no-open"`,
             note: 'Auto-detects musl libc and fetches the compatible musl portable runtime automatically.',
           },
         ];
@@ -260,8 +289,19 @@ export class CurlLauncherModal {
             title: 'Headless Screenshot + Performance Benchmark (No Browser Needed)',
             tag: 'CLI / CI',
             tagClass: 'docker',
-            cmd: `curl -fsSL ${o}/run.sh | sh -s -- --ephemeral --headless --app ./MyApp.apk --screenshot out.png --bench`,
+            cmd: `curl -fsSL ${o}/run.sh | sh -s -- --ephemeral --headless --demo android-dashboard --screenshot out.png --bench`,
             note: 'Runs entirely on host CPU without launching Chrome or a browser window — dumps boot ms, frame ms, and saves a real PNG screenshot.',
+          },
+        ];
+      case 'relay':
+        return [
+          {
+            title: 'Zero-Install Browser Relay (CORS Bypass + mTLS + ADB/simctl)',
+            tag: 'Browser Mode',
+            tagClass: 'ios',
+            relayControls: true,
+            cmd: this.relayCommand,
+            note: 'Runs the lightweight single-file APK Lab Relay on 127.0.0.1:8787 using Node.js 22+ (zero files written) so in-tab Browser Mode apps bypass CORS and support mTLS client certificates. Note: the Native Host server also co-hosts this relay automatically.',
           },
         ];
       default:
@@ -302,6 +342,50 @@ export class CurlLauncherModal {
           this.renderCommands();
         });
         controls.appendChild(toggleBtn);
+      }
+
+      if (item.relayControls) {
+        const cycleBtn = document.createElement('button');
+        cycleBtn.type = 'button';
+        cycleBtn.className = 'btn-ghost-xs';
+        cycleBtn.textContent =
+          this.relayPlatform === 'none'
+            ? '+ ADB bridge'
+            : this.relayPlatform === 'android'
+            ? '+ simctl bridge'
+            : 'Relay only';
+        cycleBtn.addEventListener('click', () => {
+          this.relayPlatform =
+            this.relayPlatform === 'none'
+              ? 'android'
+              : this.relayPlatform === 'android'
+              ? 'ios'
+              : 'none';
+          this.renderCommands();
+        });
+        controls.appendChild(cycleBtn);
+
+        const probeBtn = document.createElement('button');
+        probeBtn.type = 'button';
+        probeBtn.className = 'btn-ghost-xs';
+        probeBtn.textContent = 'Check Relay';
+        probeBtn.addEventListener('click', async () => {
+          probeBtn.disabled = true;
+          probeBtn.textContent = 'Checking…';
+          try {
+            const res = await probeRelay((this.urlInput?.value || '').trim() || 'http://127.0.0.1:8787');
+            if (res.found) {
+              this.setFeedback(`APK Lab Relay detected at ${res.origin}${res.version ? ` (${res.version})` : ''}`, 'ok');
+              this.onRelayDetected(res);
+            } else {
+              this.setFeedback(`Relay not detected: ${res.reason}`, 'error');
+            }
+          } finally {
+            probeBtn.disabled = false;
+            probeBtn.textContent = 'Check Relay';
+          }
+        });
+        controls.appendChild(probeBtn);
       }
 
       const copyBtn = document.createElement('button');

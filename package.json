@@ -1,11 +1,11 @@
 {
   "name": "mobile-browser-lab",
   "version": "1.0.0",
-  "description": "Zero-install, OS-agnostic native & browser runtime for running Android APKs and iOS IPAs/APPs at full host speed via a single curl command.",
+  "description": "Zero-install, OS-agnostic native & browser runtime for running Android APKs/AABs and iOS IPAs/APPs at full host speed via a single curl command.",
   "type": "module",
   "private": true,
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
   },
   "bin": {
     "mobile-lab": "./runtime/cli.mjs"
@@ -13,9 +13,13 @@
   "scripts": {
     "start": "node runtime/cli.mjs",
     "dev": "node scripts/dev.mjs",
+    "relay": "node runtime/relay/relay.cjs",
     "build": "node scripts/build-bundle.mjs",
     "build:bundle": "node scripts/build-bundle.mjs",
     "build:site": "node scripts/build-site.mjs",
+    "test": "node --test tests/android-engine.test.mjs tests/ios-engine.test.mjs tests/server-and-ws.test.mjs",
+    "test:curl": "sh tests/curl-zero-install.test.sh",
+    "test:visual": "node tests/visual-ui.mjs",
     "bench": "node runtime/cli.mjs --headless --bench"
   },
   "dependencies": {}

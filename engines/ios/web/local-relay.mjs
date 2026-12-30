@@ -1,7 +1,7 @@
 export const RELAY_DEFAULT_PORT = 8787;
 export const RELAY_NAME = 'apk-lab-relay';
 export const RELAY_DEFAULT_ORIGINS = ['https://madmax-dev-br.github.io', 'http://127.0.0.1:8765', 'http://localhost:8765'];
-export const RELAY_IOS_ORIGINS = ['http://127.0.0.1:8771', 'http://localhost:8771'];
+export const RELAY_IOS_ORIGINS = ['http://127.0.0.1:8771', 'http://localhost:8771', 'http://127.0.0.1:8080', 'http://localhost:8080'];
 export const RELAY_SCRIPT_PATH = 'tools/apk-lab-relay.cjs';
 export const DEFAULT_RELAY_ORIGIN = `http://127.0.0.1:${RELAY_DEFAULT_PORT}`;
 

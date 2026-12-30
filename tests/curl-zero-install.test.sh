@@ -121,7 +121,22 @@ node -e '
   }
   console.log(`[curl-test] Bare-PATH portable Node v${d.env.runtimeVersion}: android boot=${d.results[0].bootMs}ms, avgFrame=${d.results[0].avgFrameMs}ms`);
 ' "$BARE_OUT"
-pass "Bare PATH=/usr/bin:/bin zero-install downloaded portable Node & booted cleanly"
+
+BARE_IOS_OUT="$TMP_ROOT/bare-ios-bench.json"
+env -i HOME="$TMP_ROOT/bare-home" TMPDIR="$TMP_ROOT" PATH="/usr/bin:/bin" MBL_CACHE_DIR="$BARE_CACHE" "$BARE_ENV_FORCE" \
+  /bin/sh -c "curl -fsSL \"$BASE_URL/run.sh\" | sh -s -- --headless --bench --frames 2 --demo ios-counter --json" \
+  >"$BARE_IOS_OUT" 2>>"$BARE_ERR" || { cat "$BARE_ERR" >&2; fail "Bare PATH zero-install iOS curl | sh failed"; }
+
+node -e '
+  const fs = require("node:fs");
+  const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  if (!d.ok || !d.results?.[0] || d.results[0].platform !== "ios") {
+    console.error("Unexpected bare-PATH iOS output:", d);
+    process.exit(1);
+  }
+  console.log(`[curl-test] Bare-PATH portable Node v${d.env.runtimeVersion}: ios boot=${d.results[0].bootMs}ms, avgFrame=${d.results[0].avgFrameMs}ms`);
+' "$BARE_IOS_OUT"
+pass "Bare PATH=/usr/bin:/bin zero-install downloaded portable Node & booted BOTH Android + iOS cleanly"
 
 # 7. Check Docker daemon availability (run live Linux container test if daemon is running; otherwise note explicitly)
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then

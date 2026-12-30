@@ -174,6 +174,11 @@ export class ApkPlayer extends EventTarget {
   /** "Parar VM": terminates the VM Worker now; restart() starts the app again. */
   stop() { return this.call('stop'); }
   back() { this.post(envelope('back')); return this; }
+  home() { this.post(envelope('home')); return this; }
+  resumeTask() { this.post(envelope('resume-task')); return this; }
+  sendText(text) { this.post(envelope('send-text', { text: String(text ?? '') })); return this; }
+  sendKey(key, code = '') { this.post(envelope('send-key', { key: String(key ?? ''), code: String(code ?? '') })); return this; }
+  memoryWarning() { this.post(envelope('memory-warning')); return this; }
   restart() { this.post(envelope('restart')); return this; }
   /** Wipe the app's stored data (Settings > Apps > Clear storage) and restart it from empty storage. Resolves via the `data-cleared` event. */
   clearData() { this.post(envelope('clear-data')); return this; }
@@ -230,6 +235,11 @@ export class ApkPlayerElement extends HTMLElement {
   configure(patch) { return this.player ? this.player.configure(patch) : Promise.reject(new Error('The player is not mounted.')); }
   diagnostics() { return this.player ? this.player.diagnostics() : Promise.reject(new Error('The player is not mounted.')); }
   back() { this.player?.back(); return this; }
+  home() { this.player?.home(); return this; }
+  resumeTask() { this.player?.resumeTask(); return this; }
+  sendText(text) { this.player?.sendText(text); return this; }
+  sendKey(key, code = '') { this.player?.sendKey(key, code); return this; }
+  memoryWarning() { this.player?.memoryWarning(); return this; }
   restart() { this.player?.restart(); return this; }
   clearData() { this.player?.clearData(); return this; }
   destroy() { this.player?.destroy(); this.player = null; return this; }

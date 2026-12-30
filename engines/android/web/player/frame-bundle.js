@@ -111,6 +111,9 @@ reportAPKError:(error,title)=>controller.operations.reportAPKError(error,title),
 clickView:id=>controller.operations.clickView(id),
 hooks:{glSurface:(element,info)=>glSurfaces.bind(element,info),navigationChanged:value=>controller.operations.navigationChanged(value),closed:snapshot=>{status('Activity stack is empty.');controller.operations.closed(snapshot);},rendered:snapshot=>{status('');lastPendingDelay=snapshot.pendingEventDelay??null;lastHealth=snapshot.vmHealth;lastRenderAt=performance.now();lastReduced=snapshot.rasterReduced===true;controller.operations.snapshotRendered(snapshot);}}});
 controller.attach(view);view.bindVM(vm);
+document.querySelector('.sysbar-back')?.addEventListener('click',()=>controller.handle({type:'back'}));
+document.querySelector('.sysbar-home')?.addEventListener('click',()=>controller.handle({type:'home'}));
+document.querySelector('.sysbar-recents')?.addEventListener('click',()=>controller.handle({type:'resume-task'}));
 let lastPendingDelay=null,lastRenderAt=0,lastHealth=null,lastReduced=false;
 if(typeof ResizeObserver!=='undefined')new ResizeObserver(()=>{if(deviceState.bars)view.fitDevice(deviceState.bars.widthDp,deviceState.bars.heightDp);}).observe(document.getElementById('preview-stage'));
 window.addEventListener('message',event=>{
@@ -2180,6 +2183,75 @@ if(!state.runtime||!state.canGoBack)return;
 await view.flushPendingInputs();const token=operations.beginOperation();
 try{const snapshot=await vm.back();if(token===state.operation)view.renderSnapshot(snapshot);}catch(error){operations.reportAPKError(error,'back');}finally{operations.finishOperation(token);}
 }),
+home:()=>enqueue(async()=>{
+if(!state.runtime)return;
+await view.flushPendingInputs();const token=operations.beginOperation();
+try{const snapshot=await vm.home();if(token===state.operation&&snapshot)view.renderSnapshot(snapshot);}catch(error){operations.reportAPKError(error,'home');}finally{operations.finishOperation(token);}
+}),
+'resume-task':()=>enqueue(async()=>{
+if(!state.runtime)return;
+await view.flushPendingInputs();const token=operations.beginOperation();
+try{const snapshot=await vm.resumeTask();if(token===state.operation&&snapshot)view.renderSnapshot(snapshot);}catch(error){operations.reportAPKError(error,'resume-task');}finally{operations.finishOperation(token);}
+}),
+'memory-warning':()=>{try{vm.trimMemory({aggressive:true});}catch{}},
+'send-text':message=>enqueue(async()=>{
+if(!state.runtime)return;
+const text=String(message.text??'');if(!text)return;
+const active=document.activeElement;
+if(active&&(active.tagName==='INPUT'||active.tagName==='TEXTAREA')&&!active.disabled){
+const start=active.selectionStart??active.value.length,end=active.selectionEnd??active.value.length;
+active.value=active.value.slice(0,start)+text+active.value.slice(end);
+try{active.setSelectionRange(start+text.length,start+text.length);}catch{}
+active.dispatchEvent(new Event('input',{bubbles:true}));
+await view.flushPendingInputs();
+return;
+}
+const ime=state.imeState;
+if(ime?.connected&&ime.servedViewId){
+const token=operations.beginOperation();
+try{const snapshot=await vm.ime(ime.servedViewId,null,[{kind:'commit',text}]);if(token===state.operation&&snapshot)view.renderSnapshot(snapshot);}catch(error){operations.reportAPKError(error,'ime');}finally{operations.finishOperation(token);}
+return;
+}
+const fallbackInput=document.querySelector('#android-window-layer input:not([type=checkbox]):not(:disabled), #android-content input:not([type=checkbox]):not(:disabled)');
+if(fallbackInput){
+fallbackInput.focus();
+fallbackInput.value=(fallbackInput.value||'')+text;
+fallbackInput.dispatchEvent(new Event('input',{bubbles:true}));
+await view.flushPendingInputs();
+}
+}),
+'send-key':message=>enqueue(async()=>{
+if(!state.runtime)return;
+const key=String(message.key??'');if(!key)return;
+if(key==='Escape'||key==='GoBack'){handlers.back();return;}
+const active=document.activeElement;
+if(active&&(active.tagName==='INPUT'||active.tagName==='TEXTAREA')&&!active.disabled){
+if(key==='Backspace'){
+const start=active.selectionStart??active.value.length,end=active.selectionEnd??active.value.length;
+if(start!==end)active.value=active.value.slice(0,start)+active.value.slice(end);
+else if(start>0)active.value=active.value.slice(0,start-1)+active.value.slice(start);
+active.dispatchEvent(new Event('input',{bubbles:true}));
+await view.flushPendingInputs();
+return;
+}
+if(key.length===1){
+const start=active.selectionStart??active.value.length,end=active.selectionEnd??active.value.length;
+active.value=active.value.slice(0,start)+key+active.value.slice(end);
+try{active.setSelectionRange(start+1,start+1);}catch{}
+active.dispatchEvent(new Event('input',{bubbles:true}));
+await view.flushPendingInputs();
+return;
+}
+}
+const ime=state.imeState;
+if(ime?.connected&&ime.servedViewId){
+const op=key==='Backspace'?{kind:'deleteBackward'}:key==='Delete'?{kind:'deleteForward'}:key==='Enter'?{kind:'enter'}:key.length===1?{kind:'commit',text:key}:null;
+if(op){
+const token=operations.beginOperation();
+try{const snapshot=await vm.ime(ime.servedViewId,null,[op]);if(token===state.operation&&snapshot)view.renderSnapshot(snapshot);}catch(error){operations.reportAPKError(error,'ime');}finally{operations.finishOperation(token);}
+}
+}
+}),
 restart:()=>enqueue(async()=>{
 if(!source)return;
 try{await load(source.bytes?source.bytes.slice(0):await bytesOf({url:source.url}),source.activity);}catch(error){fail(error,'restart');}
@@ -2376,7 +2448,9 @@ return null;
 },
 config:message=>(!isObject(message.config)?'config.config must be an object':message.id!==undefined&&!Number.isSafeInteger(message.id)?'config.id must be an integer':null),
 call:message=>(!Number.isSafeInteger(message.id)?'call needs an integer id':!CALL_METHODS.includes(message.method)?`unknown call method ${String(message.method).slice(0,64)}`:message.args!==undefined&&!isObject(message.args)?'call.args must be an object':null),
-back:()=>null,restart:()=>null,destroy:()=>null,'clear-data':()=>null,
+back:()=>null,home:()=>null,'resume-task':()=>null,restart:()=>null,destroy:()=>null,'clear-data':()=>null,'memory-warning':()=>null,
+'send-text':message=>(str(message.text,4096)?null:'send-text needs text'),
+'send-key':message=>(str(message.key,64)?null:'send-key needs key'),
 diagnostics:message=>(Number.isSafeInteger(message.id)?null:'diagnostics needs an integer id'),
 };
 const FRAME_TYPES={

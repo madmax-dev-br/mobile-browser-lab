@@ -193,7 +193,9 @@ const HOST_TYPES = {
   },
   config: message => (!isObject(message.config) ? 'config.config must be an object' : message.id !== undefined && !Number.isSafeInteger(message.id) ? 'config.id must be an integer' : null),
   call: message => (!Number.isSafeInteger(message.id) ? 'call needs an integer id' : !CALL_METHODS.includes(message.method) ? `unknown call method ${String(message.method).slice(0, 64)}` : message.args !== undefined && !isObject(message.args) ? 'call.args must be an object' : null),
-  back: () => null, restart: () => null, destroy: () => null, 'clear-data': () => null,
+  back: () => null, home: () => null, 'resume-task': () => null, restart: () => null, destroy: () => null, 'clear-data': () => null, 'memory-warning': () => null,
+  'send-text': message => (str(message.text, 4096) ? null : 'send-text needs text'),
+  'send-key': message => (str(message.key, 64) ? null : 'send-key needs key'),
   diagnostics: message => (Number.isSafeInteger(message.id) ? null : 'diagnostics needs an integer id'),
 };
 const FRAME_TYPES = {

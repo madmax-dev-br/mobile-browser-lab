@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { resolveProjectRoot, sniffPlatformFallback } from './env.mjs';
+import {
+  isMachOBuffer,
+  resolveProjectRoot,
+  sniffPlatformFallback,
+} from './env.mjs';
 
 const PLATFORMS = ['android', 'ios'];
 
@@ -107,12 +111,13 @@ export class EngineRegistry {
     return {
       platform,
       nativeAccelerated: Boolean(caps.nativeAccelerated ?? true),
+      selfIsolated: Boolean(caps.selfIsolated ?? false),
       engineName: caps.engineName || `${platform}-native-engine`,
       modes: Array.isArray(caps.modes) ? caps.modes : ['native', 'web'],
       supportedExtensions: Array.isArray(caps.supportedExtensions)
         ? caps.supportedExtensions
         : platform === 'android'
-          ? ['.apk']
+          ? ['.apk', '.aab', '.apks', '.xapk', '.apkm']
           : ['.ipa', '.app', '.zip'],
       demos,
     };
@@ -131,6 +136,7 @@ export class EngineRegistry {
           available: true,
           engineName: e.capabilities.engineName,
           nativeAccelerated: e.capabilities.nativeAccelerated,
+          selfIsolated: e.capabilities.selfIsolated,
           modes: e.capabilities.modes,
           supportedExtensions: e.capabilities.supportedExtensions,
           demoCount: e.capabilities.demos.length,
@@ -168,10 +174,11 @@ export class EngineRegistry {
     return demos;
   }
 
-  findDemo(query) {
+  findDemo(query, platformHint = null) {
     if (!query) return null;
     const q = String(query).trim();
     const qLower = q.toLowerCase();
+    const hint = platformHint ? String(platformHint).toLowerCase() : null;
 
     const all = [];
     for (const p of PLATFORMS) {
@@ -186,11 +193,15 @@ export class EngineRegistry {
       return all.find((d) => d.platform === qLower) || null;
     }
 
+    const pool = hint === 'android' || hint === 'ios'
+      ? [...all.filter((d) => d.platform === hint), ...all.filter((d) => d.platform !== hint)]
+      : all;
+
     return (
-      all.find((d) => d.demoId.toLowerCase() === qLower) ||
-      all.find((d) => d.id.toLowerCase() === qLower) ||
-      all.find((d) => d.fileName.toLowerCase() === qLower) ||
-      all.find((d) => d.name.toLowerCase() === qLower) ||
+      pool.find((d) => d.demoId.toLowerCase() === qLower) ||
+      pool.find((d) => d.id.toLowerCase() === qLower) ||
+      pool.find((d) => d.fileName.toLowerCase() === qLower) ||
+      pool.find((d) => d.name.toLowerCase() === qLower) ||
       null
     );
   }
@@ -201,10 +212,33 @@ export class EngineRegistry {
       if (hint === 'android' || hint === 'ios') return hint;
     }
 
-    const sampleInput = bytes && bytes.length > 0 ? bytes : inputPath;
     const resolvedName = fileName || (inputPath ? path.basename(inputPath) : '');
 
-    // 1. Ask each available adapter's .detect()
+    // 1. O(1) binary magic & ZIP Central Directory tail-seek inspection first for large files on disk
+    //    (avoids adapters reading 200MB files synchronously just to sniff)
+    if (!bytes && inputPath && fs.existsSync(inputPath)) {
+      try {
+        const st = fs.statSync(inputPath);
+        if (st.isDirectory()) {
+          if (resolvedName.toLowerCase().endsWith('.app') || fs.existsSync(path.join(inputPath, 'Info.plist'))) {
+            return 'ios';
+          }
+        } else if (st.isFile() && st.size > 4 * 1024 * 1024) {
+          const fast = sniffPlatformFallback(null, resolvedName, inputPath);
+          if (fast) return fast;
+        }
+      } catch {
+        // fall through to adapter detect
+      }
+    }
+
+    // Fast Mach-O check on in-memory bytes
+    if (bytes && bytes.byteLength >= 4 && isMachOBuffer(bytes)) {
+      return 'ios';
+    }
+
+    // 2. Ask each available adapter's .detect()
+    const sampleInput = bytes && bytes.length > 0 ? bytes : inputPath;
     const matches = [];
     for (const p of PLATFORMS) {
       const entry = this.engines[p];
@@ -220,32 +254,8 @@ export class EngineRegistry {
     }
     if (matches.length === 1) return matches[0];
 
-    // 2. Fallback magic/ZIP/extension inspection
-    let inspectBytes = bytes;
-    if (!inspectBytes && inputPath && fs.existsSync(inputPath)) {
-      try {
-        const stat = fs.statSync(inputPath);
-        if (stat.isDirectory() && inputPath.toLowerCase().endsWith('.app')) {
-          return 'ios';
-        }
-        if (stat.isFile()) {
-          // Read header + tail for fast detection even on large APKs/IPAs
-          const fd = fs.openSync(inputPath, 'r');
-          try {
-            const readSize = Math.min(stat.size, 524288);
-            const buf = Buffer.allocUnsafe(readSize);
-            fs.readSync(fd, buf, 0, readSize, 0);
-            inspectBytes = buf;
-          } finally {
-            fs.closeSync(fd);
-          }
-        }
-      } catch {
-        // ignore
-      }
-    }
-
-    const fallback = sniffPlatformFallback(inspectBytes, resolvedName);
+    // 3. Fallback ZIP EOCD/CD + Mach-O + extension inspection (supports .aab/.xapk/.apks/.apkm/.app)
+    const fallback = sniffPlatformFallback(bytes || null, resolvedName, inputPath || null);
     if (fallback) return fallback;
     if (matches.length > 0) return matches[0];
     return null;

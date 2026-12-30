@@ -4,6 +4,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 
 const parsed = new URL(workerData.workerURL);
 globalThis.self = globalThis;
+globalThis.crossOriginIsolated = workerData.crossOriginIsolated === true;
 globalThis.location = { href: parsed.href, origin: parsed.origin, protocol: parsed.protocol, pathname: parsed.pathname, search: parsed.search, hash: parsed.hash };
 const listeners = new Map();
 globalThis.addEventListener = (type, fn) => { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); };
